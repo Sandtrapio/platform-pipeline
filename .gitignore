@@ -1,0 +1,6 @@
+.DS_Store
+*.swp
+*.sarif
+dist/
+sbom*.json
+.deploy-artifact/

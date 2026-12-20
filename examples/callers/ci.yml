@@ -1,0 +1,23 @@
+# Example thin caller for application repositories.
+# Copy to: <app>/.github/workflows/ci.yml
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  ci:
+    uses: stbulmer/platform-pipeline/.github/workflows/ci.yml@v1
+    permissions:
+      contents: read
+    with:
+      language: go
+      go-version: "1.27.x"
+      # working-directory: "."
+      # lint-command: ""
+      # build-command: ""
+      # test-command: ""

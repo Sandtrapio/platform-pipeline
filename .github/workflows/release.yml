@@ -1,0 +1,203 @@
+# Reusable release workflow — Layer 2 shared execution
+# Consumer check name (when caller job id is `release`):
+#   release / artifact
+#
+# Packages release artifacts, generates SBOM, optionally creates a GitHub Release.
+#
+# Example:
+#   jobs:
+#     release:
+#       uses: stbulmer/platform-pipeline/.github/workflows/release.yml@v1
+#       with:
+#         language: go
+#         create-github-release: true
+#       secrets: inherit
+
+name: release
+
+on:
+  workflow_call:
+    inputs:
+      language:
+        description: "Primary language toolchain (go | node | python | generic)"
+        required: true
+        type: string
+      working-directory:
+        description: "Directory containing the project root"
+        required: false
+        type: string
+        default: "."
+      go-version:
+        required: false
+        type: string
+        default: "1.27.x"
+      node-version:
+        required: false
+        type: string
+        default: "22"
+      python-version:
+        required: false
+        type: string
+        default: "3.12"
+      package-manager:
+        required: false
+        type: string
+        default: "npm"
+      package-command:
+        description: "Override packaging command (empty = language default)"
+        required: false
+        type: string
+        default: ""
+      artifact-path:
+        description: "Path(s) to upload as the release artifact (newline-separated globs ok)"
+        required: false
+        type: string
+        default: "dist/"
+      artifact-name:
+        description: "Name for the uploaded workflow artifact"
+        required: false
+        type: string
+        default: "release-artifact"
+      generate-sbom:
+        description: "Generate SPDX SBOM for the working directory"
+        required: false
+        type: boolean
+        default: true
+      create-github-release:
+        description: "Create a GitHub Release when ref is a tag"
+        required: false
+        type: boolean
+        default: false
+      release-tag:
+        description: "Tag for GitHub Release (defaults to github.ref_name)"
+        required: false
+        type: string
+        default: ""
+      runner:
+        required: false
+        type: string
+        default: "ubuntu-latest"
+    outputs:
+      artifact-name:
+        description: "Uploaded artifact name"
+        value: ${{ jobs.artifact.outputs.artifact-name }}
+
+permissions: {}
+
+jobs:
+  artifact:
+    name: artifact
+    runs-on: ${{ inputs.runner }}
+    permissions:
+      contents: write
+    outputs:
+      artifact-name: ${{ inputs.artifact-name }}
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Setup Go
+        if: inputs.language == 'go'
+        uses: actions/setup-go@f111f3307d8850f501ac008e886eec1fd1932a34 # v5.3.0
+        with:
+          go-version: ${{ inputs.go-version }}
+          cache-dependency-path: ${{ inputs.working-directory }}/go.sum
+
+      - name: Setup Node
+        if: inputs.language == 'node'
+        uses: actions/setup-node@1d0ff469b7ec7b3cb9d8673fde0c81c44821de2a # v4.2.0
+        with:
+          node-version: ${{ inputs.node-version }}
+          cache: ${{ inputs.package-manager }}
+          cache-dependency-path: |
+            ${{ inputs.working-directory }}/package-lock.json
+            ${{ inputs.working-directory }}/pnpm-lock.yaml
+            ${{ inputs.working-directory }}/yarn.lock
+
+      - name: Setup Python
+        if: inputs.language == 'python'
+        uses: actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38 # v5.4.0
+        with:
+          python-version: ${{ inputs.python-version }}
+
+      - name: Install Node dependencies
+        if: inputs.language == 'node'
+        run: |
+          case "${{ inputs.package-manager }}" in
+            npm) npm ci ;;
+            pnpm)
+              corepack enable
+              pnpm install --frozen-lockfile
+              ;;
+            yarn)
+              corepack enable
+              yarn install --frozen-lockfile
+              ;;
+          esac
+
+      - name: Package (Go)
+        if: inputs.language == 'go' && inputs.package-command == ''
+        run: |
+          mkdir -p dist
+          go build -trimpath -ldflags="-s -w" -o dist/app .
+
+      - name: Package (Node)
+        if: inputs.language == 'node' && inputs.package-command == ''
+        run: |
+          if npm run | grep -qE '^[[:space:]]*build[[:space:]]'; then
+            ${{ inputs.package-manager }} run build
+          fi
+          mkdir -p dist
+          if [ ! "$(ls -A dist 2>/dev/null)" ]; then
+            echo "Packaging source tarball into dist/"
+            tar -czf "dist/${{ github.event.repository.name }}-${{ github.sha }}.tgz" \
+              --exclude=./dist --exclude=./.git --exclude=./node_modules .
+          fi
+
+      - name: Package (Python)
+        if: inputs.language == 'python' && inputs.package-command == ''
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build
+          mkdir -p dist
+
+      - name: Package (generic / override)
+        if: inputs.package-command != '' || inputs.language == 'generic'
+        run: |
+          if [ -z "${{ inputs.package-command }}" ]; then
+            echo "::error::language=generic requires package-command."
+            exit 1
+          fi
+          ${{ inputs.package-command }}
+
+      - name: Generate SBOM
+        if: inputs.generate-sbom
+        uses: anchore/sbom-action@df80a981bc6edbc4e220a492d3cbe9f5547a6e75 # v0.17.9
+        with:
+          path: ${{ inputs.working-directory }}
+          format: spdx-json
+          output-file: ${{ inputs.working-directory }}/sbom.spdx.json
+          upload-artifact: false
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4.6.0
+        with:
+          name: ${{ inputs.artifact-name }}
+          path: |
+            ${{ inputs.working-directory }}/${{ inputs.artifact-path }}
+            ${{ inputs.working-directory }}/sbom.spdx.json
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Create GitHub Release
+        if: inputs.create-github-release && (startsWith(github.ref, 'refs/tags/') || inputs.release-tag != '')
+        uses: softprops/action-gh-release@c95fe1489396fe8a9eb87c0abf8aa5b2ef267fda # v2.2.1
+        with:
+          tag_name: ${{ inputs.release-tag != '' && inputs.release-tag || github.ref_name }}
+          generate_release_notes: true
+          files: |
+            ${{ inputs.working-directory }}/${{ inputs.artifact-path }}
+            ${{ inputs.working-directory }}/sbom.spdx.json

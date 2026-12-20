@@ -1,0 +1,127 @@
+# Reusable deploy workflow — Layer 2 shared execution
+# Promotes a previously built artifact/image into a GitHub Environment.
+# Does not rebuild — pass image-digest or artifact-name from prior jobs.
+#
+# Example:
+#   jobs:
+#     deploy:
+#       uses: stbulmer/platform-pipeline/.github/workflows/deploy.yml@v1
+#       with:
+#         environment: staging
+#         image-name: ghcr.io/stbulmer/infrabuilder
+#         image-digest: ${{ needs.build-image.outputs.image-digest }}
+#       secrets: inherit
+
+name: deploy
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: "GitHub Environment name (staging | production | …)"
+        required: true
+        type: string
+      deploy-command:
+        description: "Shell command to perform the deployment (required unless dry-run)"
+        required: false
+        type: string
+        default: ""
+      image-name:
+        description: "Image repository name used for promotion"
+        required: false
+        type: string
+        default: ""
+      image-digest:
+        description: "Immutable image digest to deploy (sha256:…)"
+        required: false
+        type: string
+        default: ""
+      artifact-name:
+        description: "Workflow artifact name to download before deploy"
+        required: false
+        type: string
+        default: ""
+      working-directory:
+        description: "Working directory for deploy-command"
+        required: false
+        type: string
+        default: "."
+      dry-run:
+        description: "Validate inputs and print promotion plan without deploying"
+        required: false
+        type: boolean
+        default: false
+      runner:
+        description: "GitHub-hosted runner label"
+        required: false
+        type: string
+        default: "ubuntu-latest"
+    secrets:
+      DEPLOY_CREDENTIALS:
+        description: "Opaque deployment credential consumed by deploy-command (optional)"
+        required: false
+
+permissions: {}
+
+jobs:
+  deploy:
+    name: deploy
+    runs-on: ${{ inputs.runner }}
+    environment: ${{ inputs.environment }}
+    permissions:
+      contents: read
+      packages: read
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Download artifact
+        if: inputs.artifact-name != ''
+        uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
+        with:
+          name: ${{ inputs.artifact-name }}
+          path: ${{ inputs.working-directory }}/.deploy-artifact
+
+      - name: Validate promotion inputs
+        env:
+          IMAGE_NAME: ${{ inputs.image-name }}
+          IMAGE_DIGEST: ${{ inputs.image-digest }}
+          DEPLOY_COMMAND: ${{ inputs.deploy-command }}
+          DRY_RUN: ${{ inputs.dry-run }}
+          ENVIRONMENT: ${{ inputs.environment }}
+        run: |
+          echo "### Deploy plan" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Environment: \`$ENVIRONMENT\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Image: \`${IMAGE_NAME:-"(none)"}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Digest: \`${IMAGE_DIGEST:-"(none)"}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Dry run: \`$DRY_RUN\`" >> "$GITHUB_STEP_SUMMARY"
+
+          if [ -n "$IMAGE_DIGEST" ] && [[ ! "$IMAGE_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+            echo "::error::image-digest must look like sha256:<64 hex chars> (got: $IMAGE_DIGEST)"
+            exit 1
+          fi
+
+          if [ "$DRY_RUN" != "true" ] && [ -z "$DEPLOY_COMMAND" ]; then
+            echo "::error::deploy-command is required when dry-run=false"
+            exit 1
+          fi
+
+      - name: Promote / deploy
+        if: ${{ !inputs.dry-run }}
+        env:
+          IMAGE_NAME: ${{ inputs.image-name }}
+          IMAGE_DIGEST: ${{ inputs.image-digest }}
+          DEPLOY_ENVIRONMENT: ${{ inputs.environment }}
+          DEPLOY_CREDENTIALS: ${{ secrets.DEPLOY_CREDENTIALS }}
+        run: |
+          # Credentials are available only to the consumer-supplied command.
+          ${{ inputs.deploy-command }}
+
+      - name: Dry-run notice
+        if: inputs.dry-run
+        run: |
+          echo "Dry-run complete. No deployment command executed."
+          echo "Wire environment protection rules (required reviewers, wait timer) in GitHub Environments."

@@ -1,0 +1,31 @@
+# Example thin caller for application repositories.
+# Copy to: <app>/.github/workflows/deploy.yml
+# Prefer wiring deploy after build-image in a single pipeline workflow so digests can be passed.
+name: deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Target environment
+        required: true
+        default: staging
+      image-digest:
+        description: Immutable digest sha256:…
+        required: true
+
+permissions: {}
+
+jobs:
+  deploy:
+    uses: stbulmer/platform-pipeline/.github/workflows/deploy.yml@v1
+    with:
+      environment: ${{ inputs.environment }}
+      image-name: ghcr.io/stbulmer/EXAMPLE_APP
+      image-digest: ${{ inputs.image-digest }}
+      deploy-command: ./scripts/deploy.sh "${{ inputs.environment }}"
+      # dry-run: false
+    secrets: inherit
+    permissions:
+      contents: read
+      packages: read

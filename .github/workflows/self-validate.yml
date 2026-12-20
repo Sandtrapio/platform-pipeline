@@ -1,0 +1,142 @@
+# Validate workflow contracts and exercise the reusable jobs on GitHub Actions.
+
+name: self-validate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  lint-workflows:
+    name: lint-workflows
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Lint GitHub Actions workflows
+        env:
+          ACTIONLINT_VERSION: '1.7.12'
+          ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/actionlint.tar.gz"
+          curl --fail --silent --show-error --location --output "$archive" \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          printf '%s  %s\n' "$ACTIONLINT_SHA256" "$archive" | sha256sum --check
+          tar -xzf "$archive" -C "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint" -shellcheck= -pyflakes=
+
+      - name: Check generated callers against current workflow inputs
+        run: |
+          set -euo pipefail
+          for language in go node python generic; do
+            consumer="$(mktemp -d "$RUNNER_TEMP/consumer.XXXXXX")"
+            git -C "$consumer" init --quiet
+            options=()
+            case "$language" in
+              go) options+=(--language-version 1.27.x) ;;
+              node) options+=(--language-version 22 --package-manager npm) ;;
+              python) options+=(--language-version 3.12) ;;
+              generic) options+=(--lint-command 'make lint' --build-command 'make build' --test-command 'make test') ;;
+            esac
+            ./scripts/scaffold "$consumer" --branch main --language "$language" \
+              --working-directory . --dependencies --iac-directory . "${options[@]}" --apply
+            workflows="$consumer/.github/workflows"
+            cp .github/workflows/{ci,security}.yml "$workflows/"
+            # Resolve the generated calls against the workflows under test.
+            sed -i -E 's|stbulmer/platform-pipeline/(\.github/workflows/[^ ]+)@v1$|./\1|' "$workflows/pipeline.yml"
+            for workflow in ci security; do
+              grep -Fxq "    uses: ./.github/workflows/$workflow.yml" "$workflows/pipeline.yml"
+            done
+            (cd "$consumer" && "$RUNNER_TEMP/actionlint" -shellcheck= -pyflakes=)
+          done
+
+      - name: Required reusable workflows present
+        run: |
+          set -euo pipefail
+          required=(
+            .github/workflows/ci.yml
+            .github/workflows/security.yml
+            .github/workflows/build-image.yml
+            .github/workflows/deploy.yml
+            .github/workflows/release.yml
+          )
+          for f in "${required[@]}"; do
+            test -f "$f"
+            grep -q "workflow_call" "$f"
+            grep -q "permissions:" "$f"
+            echo "ok: $f"
+          done
+
+      - name: Stable job name contract
+        run: |
+          set -euo pipefail
+          grep -q "name: lint" .github/workflows/ci.yml
+          grep -q "name: build" .github/workflows/ci.yml
+          grep -q "name: unit-test" .github/workflows/ci.yml
+          grep -q "name: secrets" .github/workflows/security.yml
+          grep -q "name: dependencies" .github/workflows/security.yml
+          grep -q "name: iac" .github/workflows/security.yml
+          grep -q "name: artifact" .github/workflows/release.yml
+          if grep -nE "uses:[[:space:]]*github/codeql-action" .github/workflows/*.yml; then
+            echo "::error::github/codeql-action requires GitHub Advanced Security on private repos; do not use it."
+            exit 1
+          fi
+          echo "stable check name contract satisfied"
+
+      - name: Required docs present
+        run: |
+          set -euo pipefail
+          for f in \
+            README.md \
+            PIPELINE_ENFORCEMENT.md \
+            docs/CONSUMER_GUIDE.md \
+            docs/GOVERNANCE.md \
+            docs/VERSIONING.md \
+            examples/callers/ci.yml
+          do
+            test -f "$f"
+            echo "ok: $f"
+          done
+
+      - name: Test consumer scaffold
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Pin audit (third-party actions use commit SHAs)
+        run: |
+          set -euo pipefail
+          # Flag uses: owner/repo@vN style (unpinned tags) inside reusable workflows.
+          if grep -nE 'uses:[[:space:]]+[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@v[0-9]' \
+            .github/workflows/ci.yml \
+            .github/workflows/security.yml \
+            .github/workflows/build-image.yml \
+            .github/workflows/deploy.yml \
+            .github/workflows/release.yml; then
+            echo "::error::Found unpinned major-version action refs; pin to commit SHAs."
+            exit 1
+          fi
+          echo "action pins look like commit SHAs"
+
+  ci:
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+    with:
+      language: go
+      working-directory: tests/fixtures/go
+
+  security:
+    uses: ./.github/workflows/security.yml
+    permissions:
+      contents: read
+    with:
+      working-directory: .
+      enable-secrets: true
+      enable-dependencies: false
+      enable-iac: false

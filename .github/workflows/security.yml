@@ -1,0 +1,136 @@
+# Reusable security workflow — Layer 2 shared execution
+# Consumer check names (when caller job id is `security`):
+#   security / secrets, security / dependencies, security / iac
+#
+# Default on: secrets, iac. Opt-in: dependencies.
+#
+# No GitHub Advanced Security dependency: CodeQL analysis and SARIF upload
+# (github/codeql-action) fail on private repos without GHAS, so scanners
+# report findings in the job log and gate via exit code instead.
+#
+# Example:
+#   jobs:
+#     security:
+#       uses: stbulmer/platform-pipeline/.github/workflows/security.yml@v1
+#       secrets: inherit
+
+name: security
+
+on:
+  workflow_call:
+    inputs:
+      language:
+        description: "DEPRECATED, ignored. Kept so existing @v1 callers stay valid (CodeQL SAST removed)."
+        required: false
+        type: string
+        default: "go"
+      working-directory:
+        description: "Directory containing the project root"
+        required: false
+        type: string
+        default: "."
+      enable-secrets:
+        description: "Run Trivy secret scan job"
+        required: false
+        type: boolean
+        default: true
+      enable-dependencies:
+        description: "Run Trivy dependency / vulnerability scan job (opt-in; default off)"
+        required: false
+        type: boolean
+        default: false
+      enable-sast:
+        description: "DEPRECATED, ignored. Kept so existing @v1 callers stay valid (CodeQL SAST removed)."
+        required: false
+        type: boolean
+        default: false
+      enable-iac:
+        description: "Run IaC scan job (Checkov)"
+        required: false
+        type: boolean
+        default: true
+      iac-directory:
+        description: "Directory for IaC scanning (relative to repo root)"
+        required: false
+        type: string
+        default: "."
+      trivy-severity:
+        description: "Trivy severity filter"
+        required: false
+        type: string
+        default: "CRITICAL,HIGH"
+      fail-on-findings:
+        description: "Fail the job when scanners report issues"
+        required: false
+        type: boolean
+        default: true
+      runner:
+        description: "GitHub-hosted runner label"
+        required: false
+        type: string
+        default: "ubuntu-latest"
+
+permissions: {}
+
+jobs:
+  secrets:
+    name: secrets
+    if: inputs.enable-secrets
+    runs-on: ${{ inputs.runner }}
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Secret scan (Trivy)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: ${{ inputs.working-directory }}
+          scanners: secret
+          exit-code: ${{ inputs.fail-on-findings && '1' || '0' }}
+          format: table
+
+  dependencies:
+    name: dependencies
+    if: inputs.enable-dependencies
+    runs-on: ${{ inputs.runner }}
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+
+      - name: Dependency and vulnerability scan (Trivy fs)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: ${{ inputs.working-directory }}
+          severity: ${{ inputs.trivy-severity }}
+          exit-code: ${{ inputs.fail-on-findings && '1' || '0' }}
+          format: table
+          ignore-unfixed: true
+
+  iac:
+    name: iac
+    if: inputs.enable-iac
+    runs-on: ${{ inputs.runner }}
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: IaC scan (Checkov)
+        uses: bridgecrewio/checkov-action@af356bf630ca156c130e0aab005a8791183d0b5a # v12.2999.0
+        with:
+          directory: ${{ inputs.iac-directory }}
+          soft_fail: ${{ inputs.fail-on-findings && 'false' || 'true' }}
+          output_format: cli
+          download_external_modules: false

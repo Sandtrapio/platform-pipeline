@@ -1,0 +1,67 @@
+# Reference pipeline for a Go app such as infrabuilder.
+# Copy/adapt to: infrabuilder/.github/workflows/pipeline.yml
+name: pipeline
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ["v*"]
+
+permissions: {}
+
+jobs:
+  ci:
+    uses: stbulmer/platform-pipeline/.github/workflows/ci.yml@v1
+    permissions:
+      contents: read
+    with:
+      language: go
+      go-version: "1.27.x"
+
+  security:
+    uses: stbulmer/platform-pipeline/.github/workflows/security.yml@v1
+    permissions:
+      contents: read
+    with:
+      enable-iac: true
+      iac-directory: "."
+
+  build-image:
+    needs: [ci, security]
+    if: github.event_name == 'push'
+    uses: stbulmer/platform-pipeline/.github/workflows/build-image.yml@v1
+    with:
+      image-name: ghcr.io/stbulmer/infrabuilder
+      push: true
+    secrets: inherit
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+
+  release:
+    needs: [ci, security]
+    if: startsWith(github.ref, 'refs/tags/')
+    uses: stbulmer/platform-pipeline/.github/workflows/release.yml@v1
+    with:
+      language: go
+      create-github-release: true
+      artifact-path: dist/
+    permissions:
+      contents: write
+
+  deploy-staging:
+    needs: [build-image]
+    if: github.ref == 'refs/heads/main'
+    uses: stbulmer/platform-pipeline/.github/workflows/deploy.yml@v1
+    with:
+      environment: staging
+      image-name: ghcr.io/stbulmer/infrabuilder
+      image-digest: ${{ needs.build-image.outputs.image-digest }}
+      deploy-command: ./scripts/deploy.sh staging
+    secrets: inherit
+    permissions:
+      contents: read
+      packages: read

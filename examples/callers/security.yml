@@ -1,0 +1,22 @@
+# Example thin caller for application repositories.
+# Copy to: <app>/.github/workflows/security.yml
+name: security
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  security:
+    uses: stbulmer/platform-pipeline/.github/workflows/security.yml@v1
+    permissions:
+      contents: read
+    with:
+      enable-secrets: true
+      enable-dependencies: false   # opt-in Trivy dependency / vulnerability scan
+      enable-iac: true
+      iac-directory: "."
+      # fail-on-findings: true

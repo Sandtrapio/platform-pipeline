@@ -1,0 +1,25 @@
+# Example thin caller for application repositories.
+# Copy to: <app>/.github/workflows/build-image.yml
+name: build-image
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+
+permissions: {}
+
+jobs:
+  build-image:
+    uses: stbulmer/platform-pipeline/.github/workflows/build-image.yml@v1
+    with:
+      image-name: ghcr.io/stbulmer/EXAMPLE_APP
+      context: "."
+      dockerfile: Dockerfile
+      push: true
+    secrets: inherit
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
