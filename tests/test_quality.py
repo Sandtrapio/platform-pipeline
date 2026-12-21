@@ -909,6 +909,22 @@ class PythonTests(Harness):
 
                 self.assertIsNone(result.report["checks"]["python"]["ruff"]["findings"])
 
+    def test_finding_in_an_edit_that_git_is_told_to_overlook_is_listed(self):
+        self.write("tests/test_age.py", "a = 1\n")
+        self.commit()
+        self.git("branch", "--quiet", "--force", "main", "HEAD")
+        self.ruff(ruff_finding(str(self.repo.resolve() / "tests/test_age.py"), 1))
+        for flag in ("assume-unchanged", "skip-worktree"):
+            with self.subTest(flag=flag):
+                self.git("update-index", f"--{flag}", "tests/test_age.py")
+                self.write("tests/test_age.py", "a = 2\n")
+
+                result = self.quality()
+
+                self.assertIn("tests/test_age.py:1:1 ruff: PT011", result.stdout)
+                self.git("update-index", f"--no-{flag}", "tests/test_age.py")
+                self.git("checkout", "--quiet", "tests/test_age.py")
+
     def assert_no_mutation_claim(self, result):
         mutation = result.report["checks"]["python"]["mutation"]
         self.assertEqual(mutation["status"], "not_run")

@@ -620,11 +620,15 @@ def ruff_check(repo, base, deadline):
     if base is None:
         deadline.check("ruff")
         return {"findings": [finding for _, finding in entries]}
-    # None, for an untracked file or one Git numbers differently, lists every finding in it.
-    changed = {
-        file: changed_lines(repo, base, file, deadline) if lines_match_git(repo / file) else None
-        for file in {finding["file"] for _, finding in entries}
-    }
+    def lines_changed(file):
+        # Git can show no difference in a file that has one, as when told to assume it is unchanged.
+        if lines_match_git(repo / file) and git(repo, deadline, "diff", "--name-only", "--merge-base", base,
+                                                 "--", f":(literal){file}"):
+            return changed_lines(repo, base, file, deadline)
+        return None
+
+    # None, also for an untracked file or one Git numbers differently, lists every finding in it.
+    changed = {file: lines_changed(file) for file in {finding["file"] for _, finding in entries}}
     # A rule can point at the first line of a block when the change is further down in it.
     findings = []
     for end, finding in entries:
