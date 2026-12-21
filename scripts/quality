@@ -553,6 +553,10 @@ def differing(repo, base, names, deadline):
                     changed.append(name)
             elif mode in ("100644", "100755") and not path.is_symlink():
                 # A file that cannot be read is not shown to be the same, so the lint gets it and says so.
+                # So does a pipe or a device, which is not opened: reading one could wait for ever.
+                if not path.is_file():
+                    changed.append(name)
+                    continue
                 path.read_bytes()
                 readable.append((name, blob))
             else:

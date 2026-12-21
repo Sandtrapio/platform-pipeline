@@ -970,6 +970,18 @@ class PythonTests(Harness):
         self.assertEqual(self.calls("ruff"), [], result.stdout)
         self.assertIn("no Go or Python files changed", result.stdout)
 
+    def test_pipe_in_place_of_a_test_file_is_not_opened(self):
+        self.write("test_hang.py", "a = 1\n")
+        self.commit()
+        self.git("branch", "--quiet", "--force", "main", "HEAD")
+        (self.repo / "test_hang.py").unlink()
+        os.mkfifo(self.repo / "test_hang.py")
+        for args in ((), ("--full",)):
+            with self.subTest(args=args):
+                result = self.quality("--timeout", "10", *args, status=1)
+
+                self.assertIsNone(result.report["checks"]["python"]["ruff"]["findings"])
+
     def assert_no_mutation_claim(self, result):
         mutation = result.report["checks"]["python"]["mutation"]
         self.assertEqual(mutation["status"], "not_run")
