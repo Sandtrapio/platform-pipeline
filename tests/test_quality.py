@@ -739,6 +739,15 @@ class PythonTests(Harness):
 
                 self.assertIsNone(result.report["checks"]["python"]["ruff"]["findings"])
 
+    def test_lone_broken_test_link_is_not_a_clean_result(self):
+        (self.repo / "tests").mkdir()
+        os.symlink("nowhere.py", self.repo / "tests/test_bad.py")
+        for args in ((), ("--full",)):
+            with self.subTest(args=args):
+                result = self.quality(*args, status=1)
+
+                self.assertIsNone(result.report["checks"]["python"]["ruff"]["findings"])
+
     def test_one_unchecked_test_file_leaves_no_result_for_the_others(self):
         outside = self.scratch / "outside.py"
         outside.write_text("x = 1\n")
