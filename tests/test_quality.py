@@ -1,7 +1,5 @@
 import json
 import os
-import runpy
-import re
 from pathlib import Path
 import shutil
 import signal
@@ -25,6 +23,9 @@ args = sys.argv[1:]
 if "--version" in args:
     print(plan["version"])
     sys.exit(plan.get("version_exit", 0))
+if "--show-settings" in args:
+    print(plan.get("settings", "linter.rules.enabled = [\\n\\ta (PT011),\\n\\tb (PT012),\\n]"))
+    sys.exit(plan.get("settings_exit", 0))
 with open(__file__ + ".calls", "a") as calls:
     calls.write(json.dumps({{"args": args, "cwd": os.getcwd()}}) + "\\n")
 print(plan.get("output", ""), flush=True)
@@ -890,6 +891,24 @@ class PythonTests(Harness):
 
         self.assertEqual(list(result.report["checks"]), ["python"])
 
+    def test_only_a_rule_that_this_ruff_says_is_enabled_is_accepted(self):
+        self.change()
+        name = str(self.repo.resolve() / "tests/test_age.py")
+        enabled = "linter.rules.enabled = [\n\ta-rule (PT011),\n]\nlinter.rules.should_fix = [\n\tother (PT012),\n]\n"
+        refused = {
+            "not among the enabled": {"settings": enabled, "report": [ruff_finding(name, 2, "PT012")]},
+            "no list of rules": {"settings": "Resolved settings", "report": []},
+            "empty list of rules": {"settings": "linter.rules.enabled = [\n]\n", "report": []},
+            "settings that failed": {"settings_exit": 2, "report": []},
+        }
+        for case, plan in refused.items():
+            with self.subTest(case=case):
+                self.ruff(**plan)
+
+                result = self.quality(status=1)
+
+                self.assertIsNone(result.report["checks"]["python"]["ruff"]["findings"])
+
     def assert_no_mutation_claim(self, result):
         mutation = result.report["checks"]["python"]["mutation"]
         self.assertEqual(mutation["status"], "not_run")
@@ -1145,18 +1164,6 @@ class RealRuffTests(unittest.TestCase):
             result = subprocess.run([str(QUALITY)], cwd=repo, capture_output=True, timeout=300)
 
             self.assertIn(b"ruff: 1 finding", result.stdout, result.stderr)
-
-    def test_rules_accepted_from_ruff_are_the_ones_the_pinned_release_enables(self):
-        with tempfile.TemporaryDirectory() as scratch:
-            Path(scratch, "a.py").write_text("")
-            settings = subprocess.run(
-                ["ruff", "check", "--isolated", "--no-cache", "--select", "PT", "--ignore", "PT018",
-                 "--show-settings", "a.py"],
-                cwd=scratch, capture_output=True, text=True, check=True, timeout=60,
-            ).stdout
-        enabled = re.search(r"^linter\.rules\.enabled = \[(.*?)^\]", settings, re.MULTILINE | re.DOTALL).group(1)
-
-        self.assertEqual(set(runpy.run_path(str(QUALITY))["PT_RULES"]), set(re.findall(r"\((PT\d+)\)", enabled)))
 
     def test_broad_raises_is_found_composite_assertion_is_not_and_nothing_is_written(self):
         with tempfile.TemporaryDirectory() as repo:
