@@ -22,7 +22,7 @@ plan = json.loads(Path(__file__ + ".plan").read_text())
 args = sys.argv[1:]
 if "--version" in args:
     print(plan["version"])
-    sys.exit(0)
+    sys.exit(plan.get("version_exit", 0))
 with open(__file__ + ".calls", "a") as calls:
     calls.write(json.dumps({{"args": args, "cwd": os.getcwd()}}) + "\\n")
 print(plan.get("output", ""), flush=True)
@@ -854,6 +854,9 @@ class PythonTests(Harness):
             "not installed": None,
             "another version": {"version": "ruff 0.1.0"},
             "no version": {"version": "something"},
+            "release candidate": {"version": "ruff 0.17.8rc1"},
+            "build after the release": {"version": "ruff 0.17.8+3 (abc1234 2026-01-01)"},
+            "version check that failed": {"version_exit": 2},
             "crashed": {"exit": 2},
             "not JSON": {"report": None, "output": "boom"},
             "not findings": {"report": [{"code": "PT011"}]},

@@ -65,8 +65,12 @@ def require(tool, cwd, deadline):
     hint = f"Install it with: {install}"
     if path is None:
         raise CheckFailed(tool, f"{tool} is not installed. {hint}")
-    output = run([path, "--version"], cwd, deadline).stdout
-    found = re.search(r"(?:version v?|^ruff )(\d+\.\d+\.\d+)", output)
+    probe = run([path, "--version"], cwd, deadline)
+    # For Ruff the probe has to succeed, and the whole version is compared: 0.17.8rc1 is not 0.17.8.
+    if tool == "ruff" and probe.returncode != 0:
+        raise CheckFailed(tool, f"{tool} --version exited {probe.returncode}:\n{output_tail(probe)}")
+    pattern = r"^ruff (\S+)" if tool == "ruff" else r"version v?(\d+\.\d+\.\d+)"
+    found = re.search(pattern, probe.stdout)
     if found is None and tool != "ruff":
         # A `go install` build of Gremlins calls itself "dev"; the module record has the version.
         found = re.search(r"\tmod\t\S+\tv(\d+\.\d+\.\d+)\s", run(["go", "version", "-m", path], cwd, deadline).stdout)
