@@ -1,5 +1,7 @@
 import json
 import os
+import runpy
+import re
 from pathlib import Path
 import shutil
 import signal
@@ -775,6 +777,8 @@ class PythonTests(Harness):
             "row that is not a number": {"location": at(True, 1), "end_location": at(True, 2)},
             "column that is not a number": {"location": at(1, True)},
             "unknown rule": {"code": "PTgarbage"},
+            "rule that does not exist": {"code": "PT999"},
+            "rule that is turned off": {"code": "PT018"},
             "rule that is not text": {"code": None},
         }
         for case, change in broken.items():
@@ -1089,6 +1093,18 @@ class RealRuffTests(unittest.TestCase):
             result = subprocess.run([str(QUALITY)], cwd=repo, capture_output=True, timeout=300)
 
             self.assertIn(b"ruff: 1 finding", result.stdout, result.stderr)
+
+    def test_rules_accepted_from_ruff_are_the_ones_the_pinned_release_enables(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            Path(scratch, "a.py").write_text("")
+            settings = subprocess.run(
+                ["ruff", "check", "--isolated", "--no-cache", "--select", "PT", "--ignore", "PT018",
+                 "--show-settings", "a.py"],
+                cwd=scratch, capture_output=True, text=True, check=True, timeout=60,
+            ).stdout
+        enabled = re.search(r"^linter\.rules\.enabled = \[(.*?)^\]", settings, re.MULTILINE | re.DOTALL).group(1)
+
+        self.assertEqual(set(runpy.run_path(str(QUALITY))["PT_RULES"]), set(re.findall(r"\((PT\d+)\)", enabled)))
 
     def test_broad_raises_is_found_composite_assertion_is_not_and_nothing_is_written(self):
         with tempfile.TemporaryDirectory() as repo:
