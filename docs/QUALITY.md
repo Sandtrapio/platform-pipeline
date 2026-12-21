@@ -1,6 +1,6 @@
 # Local test quality check
 
-`scripts/quality` says where the tests would not notice a defect. An agent runs it in the repository it is changing, before it commits. It covers Go.
+`scripts/quality` says where the tests would not notice a defect. An agent runs it in the repository it is changing, before it commits. It covers Go, and lints Python tests.
 
 **It is advisory.** Findings exit 0. No workflow runs it, no check depends on it, and nothing stops a commit that ignores it. The agent fixes each finding or says why not.
 
@@ -32,9 +32,17 @@ quality-check --json /tmp/q.json     # also write the result as JSON
 
 "Changed" means every difference from the merge base with `origin/HEAD` (else `origin/main`, `origin/master`, `main`, `master`), including staged, unstaged and untracked files. The script does not fetch.
 
+## Python
+
+Python gets lint only: Ruff's `PT` rules without `PT018`, on changed test files. A test file is `test_*.py`, `*_test.py`, `conftest.py` or anything under a `test` or `tests` directory. A finding is listed if any line it spans changed, and the repository's own Ruff settings are ignored. In a file with a lone carriage return, or one that is a link, Git cannot say which lines changed, so all its findings are listed. Ruff reads the files and writes nothing, so no container, database or project dependency is involved.
+
+**No mutation testing is run for Python.** The output says so; it never reports a count.
+
 ## What it needs
 
-- Git, Python 3.9+ and Go.
+- Git and Python 3.9+.
+- For Go: Go, and the two Go tools below.
+- For Python test files: Ruff 0.17.8 on `PATH`: `curl -LsSf https://astral.sh/ruff/0.17.8/install.sh | sh`
 - Gremlins 0.9.0: `go install github.com/go-gremlins/gremlins/cmd/gremlins@v0.9.0`
 - golangci-lint 2.15.0: `go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0`
 
@@ -53,17 +61,20 @@ quality (changed since main): 1 survived, 1 killed, 0 not covered; usetesting: 0
 | `NOT COVERED` | No test in the package runs this line. | Test it, or say why not. |
 | `TIMED OUT`, `RUN TIMED OUT`, `NOT VIABLE`, `FLAKY` | No verdict for this mutant. | Read it as unknown, not as killed. |
 | `usetesting` | A test uses `os` where `testing` cleans up for you. | Use the `t` method named in the message. |
+| `ruff` | A `pytest` style rule, such as a `pytest.raises` too broad to mean anything. | Fix it, or say why not. |
 
 | Summary says | Meaning | Exit |
 | --- | --- | --- |
 | counts | The checks ran. | 0 |
-| `not run (...)` | There was nothing to do, such as no mutant on the changed lines. | 0 |
+| `not run (...)` | There was nothing to do, such as no mutant on the changed lines, or the check is not done for that language. | 0 |
 | `INCOMPLETE ... not available (tool)` | That tool is missing, broke or ran out of time. **This is not a clean result.** | 1 |
-| `no Go files changed` | Nothing to check. | 0 |
+| `no Go or Python files changed` | Nothing to check. | 0 |
 
-In the JSON report, `status` is `ok` or `failed`, and `checks.go.mutation` and `checks.go.usetesting` each have their own `status` (`ok`, `not_run` or `failed`). `notes` lists the gaps. A count with no result is `null`, never `0`. If Git itself runs out of time, `checks` is empty and `status` is `failed`. There is no report if the script could not start, for example outside a Git repository.
+In the JSON report, `status` is `ok` or `failed`, and `checks.go.mutation`, `checks.go.usetesting`, `checks.python.mutation` and `checks.python.ruff` each have their own `status` (`ok`, `not_run` or `failed`). When both languages changed, the summary names each. `notes` lists the gaps. A count with no result is `null`, never `0`. If Git itself runs out of time, `checks` is empty and `status` is `failed`. There is no report if the script could not start, for example outside a Git repository.
 
 ## Limits
+
+These are about Go, except as said.
 
 - Mutation runs each package's own untagged tests. It does not use `--integration`, `--cross-package` or build tags, so code that only integration or smoke tests exercise shows as `LIVED` or `NOT COVERED`.
 - `--lint-tags` affects the linter only. Running tagged tests once per mutant can reach a real cluster or database.
@@ -77,3 +88,5 @@ In the JSON report, `status` is `ok` or `failed`, and `checks.go.mutation` and `
 - The run executes the repository's tests in the working tree, so files those tests leave behind stay there. Check `git status` before committing.
 - A `.gremlins.yaml` in the repository still applies. Its excluded files are reported as a gap, and a configured dry run fails. Mutator types it turns off are not reported.
 - Mutation uses at most six workers with one CPU each.
+- Python: only test files are linted, and a change to other `.py` files is not checked at all. A changed test path that does not lead to a file inside the repository (a broken link, or a link out of it) is reported as a gap.
+- Python: a change that only deletes lines, such as removing `match=` from a `pytest.raises`, is not reported until `--full`. One test file that Ruff cannot parse fails the whole Python lint, as code that does not compile does for Go. So does anything Ruff writes to stderr, because a skipped file is reported only there: a malformed `# noqa` comment, which Ruff warns about, has to be fixed before the lint gives a result.

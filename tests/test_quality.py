@@ -26,6 +26,8 @@ if "--version" in args:
 with open(__file__ + ".calls", "a") as calls:
     calls.write(json.dumps({{"args": args, "cwd": os.getcwd()}}) + "\\n")
 print(plan.get("output", ""), flush=True)
+sys.stderr.write(plan.get("stderr", ""))
+sys.stderr.flush()
 if plan.get("child"):
     import subprocess
     child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
@@ -72,7 +74,12 @@ def lint_issue(file, line):
             "Pos": {"Filename": file, "Line": line, "Column": 1}}
 
 
-class QualityTests(unittest.TestCase):
+def ruff_finding(file, line, code="PT011", end=None):
+    return {"filename": file, "location": {"row": line, "column": 1}, "end_location": {"row": end or line, "column": 2},
+            "code": code, "message": "too broad"}
+
+
+class Harness(unittest.TestCase):
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
@@ -133,6 +140,8 @@ class QualityTests(unittest.TestCase):
         result.report = json.loads(report.read_text()) if report.exists() else None
         return result
 
+
+class QualityTests(Harness):
     def test_surviving_mutant_is_reported_with_file_line_and_change(self):
         self.write("big.go", SOURCE)
         self.fake("gremlins", version="gremlins version 0.9.0 linux/amd64", report=gremlins_report(
@@ -162,7 +171,7 @@ class QualityTests(unittest.TestCase):
 
         result = self.quality()
 
-        self.assertEqual(result.stdout, "quality (changed since main): no Go files changed\n")
+        self.assertEqual(result.stdout, "quality (changed since main): no Go or Python files changed\n")
         self.assertEqual(result.report["status"], "ok")
 
     def test_missing_tool_is_named_and_is_not_a_clean_result(self):
@@ -555,7 +564,7 @@ class QualityTests(unittest.TestCase):
             self.assertIn(f"{name} is in a directory that ./... skips, so it was not checked", result.stdout)
         self.assertEqual(
             result.stdout.splitlines()[-1],
-            "quality (changed since main): no checkable Go files changed; 2 gaps in what was checked, see above",
+            "quality (changed since main): no checkable Go or Python files changed; 2 gaps in what was checked, see above",
         )
 
     def test_lint_position_that_cannot_exist_is_not_a_clean_result(self):
@@ -665,6 +674,329 @@ class QualityTests(unittest.TestCase):
         result = self.quality()
 
         self.assertIn("../elsewhere.go:4:11 LIVED", result.stdout)
+
+
+class PythonTests(Harness):
+    def setUp(self):
+        super().setUp()
+        self.ruff()
+
+    def ruff(self, *findings, **plan):
+        self.fake("ruff", **{"version": "ruff 0.17.8", "report": list(findings), **plan})
+
+    def change(self):
+        self.write("pkg/age.py", "def adult(age):\n    return age >= 18\n")
+        self.write("tests/test_age.py", "def test_adult():\n    pass\n")
+
+    def test_ruff_that_says_it_skipped_a_file_is_not_a_clean_result(self):
+        self.change()
+        self.ruff(stderr="warning: Failed to lint tests/test_age.py: stream did not contain valid UTF-8\n")
+
+        result = self.quality(status=1)
+
+        self.assertIsNone(result.report["checks"]["python"]["ruff"]["findings"])
+        self.assertIn("Failed to lint tests/test_age.py", result.stdout)
+
+    def test_file_with_a_carriage_return_in_its_name_is_linted(self):
+        self.write("tests/test_odd\rname.py", "a = 1\n")
+
+        self.quality()
+
+        args = self.calls("ruff")[0]["args"]
+        self.assertEqual(args[args.index("--") + 1:], ["./tests/test_odd\rname.py"])
+
+    def test_diagnostic_span_that_is_not_in_the_file_is_not_a_clean_result(self):
+        self.write("tests/test_age.py", "a = 1\nb = 2\n")
+        name = str(self.repo.resolve() / "tests/test_age.py")
+        spans = {
+            "ends before it starts": ((2, 1), (0, 1)),
+            "ends at an earlier column": ((2, 5), (2, 1)),
+            "starts before the first line": ((0, 1), (1, 1)),
+            "no column": ((1, 0), (1, 2)),
+            "starts past the file": ((3, 1), (3, 2)),
+            "ends past the file": ((1, 1), (10**12, 1)),
+        }
+        for case, ((row, column), (end_row, end_column)) in spans.items():
+            with self.subTest(case=case):
+                self.ruff({**ruff_finding(name, row), "location": {"row": row, "column": column},
+                           "end_location": {"row": end_row, "column": end_column}})
+
+                result = self.quality(status=1)
+
+                self.assertIsNone(result.report["checks"]["python"]["ruff"]["findings"])
+
+    def test_changed_test_path_that_is_not_a_readable_file_is_a_named_gap(self):
+        (self.repo / "tests").mkdir()
+        os.symlink("nowhere.py", self.repo / "tests/test_broken_link.py")
+        for args in ((), ("--full",)):
+            with self.subTest(args=args):
+                result = self.quality(*args)
+
+                self.assertIn("tests/test_broken_link.py", result.stdout)
+                self.assertIn("1 gap", result.stdout.splitlines()[-1])
+                self.assertIn("no test files could be linted", result.stdout)
+
+    def assert_no_mutation_claim(self, result):
+        mutation = result.report["checks"]["python"]["mutation"]
+        self.assertEqual(mutation["status"], "not_run")
+        for field in ("survived", "killed", "not_covered", "no_verdict", "mutants"):
+            self.assertIsNone(mutation[field])
+        self.assertIn("mutation: not run (not done for Python)", result.stdout)
+        self.assertNotIn("survived", result.stdout)
+
+    def test_lint_finding_is_listed_exits_zero_and_mutation_is_not_claimed(self):
+        self.change()
+        self.ruff(ruff_finding(str(self.repo.resolve() / "tests/test_age.py"), 2))
+
+        result = self.quality()
+
+        self.assertIn("tests/test_age.py:2:1 ruff: PT011 too broad", result.stdout)
+        self.assertEqual(
+            result.stdout.splitlines()[-1],
+            "quality (changed since main): mutation: not run (not done for Python); ruff: 1 finding",
+        )
+        self.assert_no_mutation_claim(result)
+
+    def test_ruff_gets_the_changed_test_files_and_the_pt_rules_without_pt018(self):
+        self.write("tests/test_old.py", "x = 1\n")
+        self.commit()
+        self.git("branch", "--quiet", "--force", "main", "HEAD")
+        self.change()
+        self.write("conftest.py", "")
+        self.write("pkg/age_test.py", "")
+
+        self.quality()
+
+        args = self.calls("ruff")[0]["args"]
+        # With ./ in front, Ruff cannot take a path that starts with @ for a file of arguments.
+        self.assertEqual(args[args.index("--") + 1:], ["./conftest.py", "./pkg/age_test.py", "./tests/test_age.py"])
+        for option, value in (("--select", "PT"), ("--ignore", "PT018")):
+            self.assertEqual(args[args.index(option) + 1], value)
+        self.assertIn("--isolated", args)
+        self.assertIn("--no-cache", args)
+
+    def test_lint_findings_are_limited_to_changed_lines(self):
+        self.write("tests/test_age.py", "a = 1\nb = 2\n")
+        self.commit()
+        self.git("branch", "--quiet", "--force", "main", "HEAD")
+        self.write("tests/test_age.py", "a = 1\nb = 3\n")
+        name = str(self.repo.resolve() / "tests/test_age.py")
+        self.ruff(ruff_finding(name, 1), ruff_finding(name, 2))
+
+        result = self.quality()
+
+        self.assertIn("tests/test_age.py:2:1", result.stdout)
+        self.assertNotIn("tests/test_age.py:1:1", result.stdout)
+
+    def test_source_only_change_needs_no_ruff_and_reports_nothing_as_zero(self):
+        (self.tools / "ruff").unlink()
+        self.write("pkg/age.py", "x = 1\n")
+
+        result = self.quality()
+
+        self.assert_no_mutation_claim(result)
+        self.assertIsNone(result.report["checks"]["python"]["ruff"]["findings"])
+        self.assertIn("ruff: not run (no test files changed)", result.stdout)
+
+    def test_ruff_that_did_not_run_is_not_a_clean_result(self):
+        self.change()
+        name = str(self.repo.resolve() / "tests/test_age.py")
+        broken = {
+            "not installed": None,
+            "another version": {"version": "ruff 0.1.0"},
+            "no version": {"version": "something"},
+            "crashed": {"exit": 2},
+            "not JSON": {"report": None, "output": "boom"},
+            "not findings": {"report": [{"code": "PT011"}]},
+            "file it cannot parse": {"report": [ruff_finding(name, 1, code="invalid-syntax")]},
+            "file it was not given": {"report": [ruff_finding("/etc/passwd", 1)]},
+        }
+        for case, plan in broken.items():
+            with self.subTest(case=case):
+                if plan is None:
+                    (self.tools / "ruff").unlink()
+                else:
+                    self.ruff(**plan)
+
+                result = self.quality(status=1)
+
+                lint = result.report["checks"]["python"]["ruff"]
+                self.assertEqual(lint["status"], "failed")
+                self.assertIsNone(lint["findings"])
+                self.assertIn("INCOMPLETE", result.stdout.splitlines()[-1])
+                self.assertIn("ruff: not available (ruff)", result.stdout.splitlines()[-1])
+
+    def test_ruff_over_the_time_limit_is_not_a_clean_result(self):
+        self.change()
+        self.ruff(sleep=30)
+
+        result = self.quality("--timeout", "2", status=1)
+
+        self.assertIn("ran out of time", result.stdout)
+        self.assertIsNone(result.report["checks"]["python"]["ruff"]["findings"])
+
+    def test_slow_mutation_run_cannot_cost_the_python_lint_result(self):
+        self.change()
+        self.write("big.go", SOURCE)
+        self.fake("gremlins", version="gremlins version 0.9.0 linux/amd64", sleep=30)
+
+        result = self.quality("--timeout", "3", status=1)
+
+        self.assertEqual(result.report["checks"]["python"]["ruff"]["findings"], [])
+        self.assertEqual(result.report["checks"]["go"]["mutation"]["status"], "failed")
+
+    def test_finding_that_spans_a_changed_line_is_listed(self):
+        self.write("tests/test_age.py", "a = 1\nb = 2\nc = 3\n")
+        self.commit()
+        self.git("branch", "--quiet", "--force", "main", "HEAD")
+        self.write("tests/test_age.py", "a = 1\nb = 2\nc = 4\n")
+        self.ruff(ruff_finding(str(self.repo.resolve() / "tests/test_age.py"), 1, "PT012", end=3))
+
+        result = self.quality()
+
+        self.assertIn("tests/test_age.py:1:1 ruff: PT012", result.stdout)
+
+    def test_git_failing_while_findings_are_placed_is_named_as_git(self):
+        self.write("tests/test_age.py", "a = 1\n")
+        self.ruff(ruff_finding(str(self.repo.resolve() / "tests/test_age.py"), 1))
+        self.commit()
+        real = os.readlink(self.tools / "git")
+        (self.tools / "git").unlink()
+        (self.tools / "git").write_text(
+            f'#!/bin/sh\ncase "$*" in *--unified=0*) echo broken >&2; exit 1;; esac\nexec {real} "$@"\n'
+        )
+        (self.tools / "git").chmod(0o755)
+
+        result = subprocess.run(
+            [sys.executable, str(QUALITY)], cwd=self.repo, env={**os.environ, "PATH": str(self.tools)},
+            capture_output=True, text=True, timeout=60,
+        )
+
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("git diff failed: broken", result.stderr)
+        self.assertNotIn("0 findings", result.stdout)
+
+    def test_test_file_linking_outside_the_repository_is_a_gap_and_is_not_opened(self):
+        outside = self.scratch / "outside.py"
+        outside.write_text("x = 1\n")
+        (self.repo / "tests").mkdir()
+        os.symlink(outside, self.repo / "tests/test_link.py")
+
+        result = self.quality()
+
+        self.assertIn("tests/test_link.py does not lead to a file inside the repository", result.stdout)
+        self.assertEqual(self.calls("ruff"), [])
+        self.assertIn("1 gap", result.stdout.splitlines()[-1])
+
+    def test_deleting_python_files_is_reported_as_nothing_to_run(self):
+        self.write("tests/test_old.py", "")
+        self.commit()
+        self.git("branch", "--quiet", "--force", "main", "HEAD")
+        (self.repo / "tests/test_old.py").unlink()
+
+        result = self.quality()
+
+        self.assertIn("ruff: not run (no test files changed)", result.stdout)
+        self.assert_no_mutation_claim(result)
+
+    def test_both_languages_are_named_in_the_summary(self):
+        self.change()
+        self.write("big.go", SOURCE)
+
+        result = self.quality()
+
+        self.assertIn("go: 0 survived, 1 killed", result.stdout)
+        self.assertIn("python: mutation: not run", result.stdout)
+
+
+@unittest.skipUnless(shutil.which("ruff"), "needs Ruff on PATH")
+class RealRuffTests(unittest.TestCase):
+    TEST = (
+        "import pytest\n\n\ndef test_type():\n    with pytest.raises(ValueError):\n        int('x')\n\n\n"
+        "def test_both():\n    assert 1 and 2\n"
+    )
+
+    def lint(self, files, *args):
+        with tempfile.TemporaryDirectory() as repo:
+            subprocess.run(["git", "init", "--quiet", "--initial-branch=main", repo], check=True)
+            identity = ["-c", "user.name=t", "-c", "user.email=t@example.com"]
+            subprocess.run(["git", "-C", repo, *identity, "commit", "--quiet", "--allow-empty", "-m", "i"], check=True)
+            Path(repo, "tests").mkdir()
+            for name, content in files.items():
+                Path(repo, "tests", name).write_bytes(content)
+            return subprocess.run([str(QUALITY), *args], cwd=repo, capture_output=True, timeout=300)
+
+    BROAD = b'import pytest\ndef test_x():\n    with pytest.raises(ValueError):\n        int("x")\n'
+
+    def test_file_ruff_cannot_read_is_not_a_clean_result(self):
+        files = {"test_ok.py": b"def test_ok():\n    pass\n", "test_latin.py": b"# coding: latin-1\n# caf\xe9\n" + self.BROAD}
+        for args in ((), ("--full",)):
+            with self.subTest(args=args):
+                result = self.lint(files, *args)
+
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn(b"ruff: not available", result.stdout)
+
+    def test_finding_in_a_file_with_a_carriage_return_in_its_name_is_listed(self):
+        for args in ((), ("--full",)):
+            with self.subTest(args=args):
+                result = self.lint({"test_odd\rname.py": self.BROAD}, *args)
+
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(b"PT011", result.stdout)
+                self.assertIn(b"ruff: 1 finding", result.stdout)
+
+    def test_finding_is_listed_where_git_cannot_say_which_line_changed(self):
+        with tempfile.TemporaryDirectory() as repo:
+            git = ["git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@example.com"]
+            subprocess.run(["git", "init", "--quiet", "--initial-branch=main", repo], check=True)
+            test = Path(repo, "test_cr.py")
+            # Ruff counts four lines here and Git one.
+            test.write_bytes(self.BROAD.replace(b"\n", b"\r"))
+            subprocess.run([*git, "add", "-A"], check=True)
+            subprocess.run([*git, "commit", "--quiet", "-m", "i"], check=True)
+            test.write_bytes(test.read_bytes().replace(b'int("x")', b'int("y")'))
+
+            result = subprocess.run([str(QUALITY)], cwd=repo, capture_output=True, timeout=300)
+
+            self.assertIn(b"ruff: 1 finding", result.stdout, result.stderr)
+
+    def test_name_that_is_not_utf8_is_not_a_clean_result(self):
+        for args in ((), ("--full",)):
+            with self.subTest(args=args):
+                result = self.lint({os.fsdecode(b"test_\xff.py"): self.BROAD}, *args)
+
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertNotIn(b"ruff: 0 findings", result.stdout)
+
+    def test_finding_in_a_changed_symlink_is_listed(self):
+        with tempfile.TemporaryDirectory() as repo:
+            git = ["git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@example.com"]
+            subprocess.run(["git", "init", "--quiet", "--initial-branch=main", repo], check=True)
+            Path(repo, "a.py").write_bytes(b"a = 1\n")
+            Path(repo, "b.py").write_bytes(self.BROAD)
+            Path(repo, "test_link.py").symlink_to("a.py")
+            subprocess.run([*git, "add", "-A"], check=True)
+            subprocess.run([*git, "commit", "--quiet", "-m", "i"], check=True)
+            Path(repo, "test_link.py").unlink()
+            Path(repo, "test_link.py").symlink_to("b.py")
+
+            result = subprocess.run([str(QUALITY)], cwd=repo, capture_output=True, timeout=300)
+
+            self.assertIn(b"ruff: 1 finding", result.stdout, result.stderr)
+
+    def test_broad_raises_is_found_composite_assertion_is_not_and_nothing_is_written(self):
+        with tempfile.TemporaryDirectory() as repo:
+            subprocess.run(["git", "init", "--quiet", "--initial-branch=main", repo], check=True)
+            identity = ["-c", "user.name=t", "-c", "user.email=t@example.com"]
+            subprocess.run(["git", "-C", repo, *identity, "commit", "--quiet", "--allow-empty", "-m", "i"], check=True)
+            Path(repo, "tests").mkdir()
+            Path(repo, "tests/test_age.py").write_text(self.TEST)
+            result = subprocess.run([str(QUALITY)], cwd=repo, capture_output=True, text=True, timeout=300)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("tests/test_age.py:5:24 ruff: PT011", result.stdout)
+            self.assertNotIn("PT018", result.stdout)
+            self.assertEqual(sorted(os.listdir(repo)), [".git", "tests"])
 
 
 @unittest.skipUnless(

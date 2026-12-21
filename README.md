@@ -45,7 +45,7 @@ Full contract: [docs/CONSUMER_GUIDE.md](docs/CONSUMER_GUIDE.md).
 
 ## Local test quality check
 
-Before committing Go changes, an agent can run `scripts/quality` in the repository it is changing. It lists the mutants the tests do not catch. It is advisory and no workflow runs it. See [docs/QUALITY.md](docs/QUALITY.md).
+Before committing Go or Python changes, an agent can run `scripts/quality` in the repository it is changing. For Go it lists the mutants the tests do not catch; for Python it lints the changed tests. It is advisory and no workflow runs it. See [docs/QUALITY.md](docs/QUALITY.md).
 
 ## Languages supported (initial)
 

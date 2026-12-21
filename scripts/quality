@@ -23,6 +23,7 @@ LINE_DIRECTIVE = re.compile(r"^//line [^\n]*:\d+|/\*line [^\n]*?:\d+\*/", re.MUL
 TOOLS = {
     "gremlins": ("0.9.0", "go install github.com/go-gremlins/gremlins/cmd/gremlins@v0.9.0"),
     "golangci-lint": ("2.15.0", "go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0"),
+    "ruff": ("0.17.8", "curl -LsSf https://astral.sh/ruff/0.17.8/install.sh | sh"),
 }
 
 
@@ -64,8 +65,8 @@ def require(tool, cwd, deadline):
     if path is None:
         raise CheckFailed(tool, f"{tool} is not installed. {hint}")
     output = run([path, "--version"], cwd, deadline).stdout
-    found = re.search(r"version v?(\d+\.\d+\.\d+)", output)
-    if found is None:
+    found = re.search(r"(?:version v?|^ruff )(\d+\.\d+\.\d+)", output)
+    if found is None and tool != "ruff":
         # A `go install` build of Gremlins calls itself "dev"; the module record has the version.
         found = re.search(r"\tmod\t\S+\tv(\d+\.\d+\.\d+)\s", run(["go", "version", "-m", path], cwd, deadline).stdout)
     version = found.group(1) if found else "of unknown version"
@@ -74,11 +75,11 @@ def require(tool, cwd, deadline):
     return path
 
 
-def run(command, cwd, deadline=None):
+def run(command, cwd, deadline=None, errors="replace"):
     """Run a command in its own process group, so that nothing it starts outlives the limit."""
     process = subprocess.Popen(
         command, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        text=True, errors="replace", start_new_session=True,
+        start_new_session=True,
     )
     try:
         timeout = None if deadline is None else max(0, deadline.at - time.monotonic())
@@ -89,7 +90,10 @@ def run(command, cwd, deadline=None):
     finally:
         # Even when the leader has exited, something it started may still be running.
         stop(process)
-    return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+    # Not text mode, which turns a carriage return into a newline, even in the name of a file.
+    return subprocess.CompletedProcess(
+        command, process.returncode, stdout.decode(errors=errors), stderr.decode(errors=errors),
+    )
 
 
 def stop(process):
@@ -111,7 +115,8 @@ def stop(process):
 
 
 def git(repo, deadline, *args):
-    result = run(["git", *args], repo, deadline)
+    # A name Git lists has to lead back to its file, also when it is not UTF-8.
+    result = run(["git", *args], repo, deadline, errors="surrogateescape")
     if result.returncode != 0:
         raise ValueError(f"git {args[0]} failed: {result.stderr.strip()}")
     return result.stdout
@@ -344,7 +349,8 @@ def changed_files(repo, base, deadline):
 
 def all_files(repo, deadline):
     listed = git(repo, deadline, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
-    return [name for name in listed.split("\0") if name and (repo / name).is_file()]
+    # lexists keeps a link that leads nowhere, so that a check can say it did not read it.
+    return [name for name in listed.split("\0") if name and os.path.lexists(repo / name) and not (repo / name).is_dir()]
 
 
 def attempt(check, tool, fields, *args):
@@ -442,12 +448,105 @@ def check_go(repo, files, base, lint_tags, deadline):
     return {name: checks[name] for name in order if name in checks}, skipped + notes
 
 
-# A language is the suffix of its source files and the function that checks them.
-LANGUAGES = {"go": (".go", check_go)}
+def is_python_test(name):
+    path = Path(name)
+    return (path.name == "conftest.py" or path.name.startswith("test_") or path.stem.endswith("_test")
+            or any(part in ("test", "tests") for part in path.parts[:-1]))
 
 
-def summarise(status, checks):
+def lines_match_git(path):
+    """Whether Ruff's line numbers in this file are also Git's."""
+    # Git shows a link as the one line naming its target, and does not end a line at a lone carriage return.
+    return not path.is_symlink() and b"\r" not in path.read_bytes().replace(b"\r\n", b"")
+
+
+def ruff_check(repo, tests, unread, base, deadline):
+    if not tests:
+        if unread:
+            raise NotRun("no test files could be linted")
+        raise NotRun("no test files" if base is None else "no test files changed")
+    path = require("ruff", repo, deadline)
+    # --isolated: as with golangci-lint, the repository's own settings do not change what is checked.
+    result = run(
+        [path, "check", "--isolated", "--no-cache", "--select", "PT", "--ignore", "PT018",
+         # ./ keeps a path that starts with @ from being read as a file of arguments.
+         "--output-format", "json", "--exit-zero", "--", *(f"./{name}" for name in tests)],
+        repo, deadline,
+    )
+    entries = []
+    try:
+        if result.returncode != 0:
+            raise ValueError
+        for entry in expect(json.loads(result.stdout), list):
+            file = from_root(repo, repo, expect(entry["filename"], str))
+            code, message = entry["code"], expect(entry["message"], str)
+            line, column = (expect(entry["location"][field], int) for field in ("row", "column"))
+            end, end_column = (expect(entry["end_location"][field], int) for field in ("row", "column"))
+            # Ruff reports a file it cannot read or parse as a finding, and checks none of its rules.
+            if not str(code).startswith("PT"):
+                raise CheckFailed("ruff", f"ruff could not check {file}: {message}")
+            if file not in tests:
+                raise ValueError
+            # A span that is not in the file says nothing about which lines the finding is on.
+            last = len((repo / file).read_bytes().splitlines())
+            if not (1 <= line <= end <= last and min(column, end_column) >= 1 and (line, column) <= (end, end_column)):
+                raise ValueError
+            entries.append((end, {"file": file, "line": line, "column": column, "message": f"{code} {message}"}))
+    except (ValueError, KeyError, TypeError):
+        raise CheckFailed("ruff", f"ruff exited {result.returncode} without readable results:\n{output_tail(result)}")
+    # Ruff exits 0 after skipping a file it cannot read, and only this says so.
+    if result.stderr.strip():
+        warnings = "\n".join(result.stderr.strip().splitlines()[-15:])
+        raise CheckFailed("ruff", f"ruff warned, so it may not have checked everything:\n{warnings}")
+    if base is None:
+        return {"findings": [finding for _, finding in entries]}
+    # None, for an untracked file or one Git numbers differently, lists every finding in it.
+    changed = {
+        file: changed_lines(repo, base, file, deadline) if lines_match_git(repo / file) else None
+        for file in {finding["file"] for _, finding in entries}
+    }
+    # A rule can point at the first line of a block when the change is further down in it.
+    return {"findings": [
+        finding for end, finding in entries
+        if changed[finding["file"]] is None or any(finding["line"] <= n <= end for n in changed[finding["file"]])
+    ]}
+
+
+def check_python(repo, files, base, lint_tags, deadline):
+    tests, notes = [], []
+    for name in files:
+        # A deleted file leaves nothing to check.
+        if not is_python_test(name) or not os.path.lexists(repo / name):
+            continue
+        if read_inside(repo, repo / name) is None:
+            notes.append(f"{name} does not lead to a file inside the repository, so it was not linted")
+        else:
+            tests.append(name)
+    fields = ("survived", "killed", "not_covered", "no_verdict", "mutants")
+    return {
+        # Said outright, with no counts: nothing was mutated, which is not the same as nothing surviving.
+        "mutation": {"status": "not_run", "reason": "not done for Python", **dict.fromkeys(fields)},
+        "ruff": attempt(ruff_check, "ruff", ("findings",), repo, tests, notes, base, deadline),
+    }, notes
+
+
+# A language is the suffix of its source files and the function that checks them. Python is first
+# because its lint takes seconds, and a slow mutation run must not cost its result.
+LANGUAGES = {"python": (".py", check_python), "go": (".go", check_go)}
+
+
+def summarise(status, languages):
     parts = [] if status == "ok" else ["INCOMPLETE"]
+    for language, checks in languages.items():
+        start = len(parts)
+        summarise_language(parts, checks.items())
+        # With one language there is nothing to tell apart.
+        if len(languages) > 1:
+            parts[start] = f"{language}: {parts[start]}"
+    return "; ".join(parts)
+
+
+def summarise_language(parts, checks):
     for name, check in checks:
         if check["status"] == "failed":
             parts.append(f"{name}: not available ({check['tool']})")
@@ -461,7 +560,6 @@ def summarise(status, checks):
         else:
             count = len(check["findings"])
             parts.append(f"{name}: {count} finding{plural(count)}")
-    return "; ".join(parts)
 
 
 def check_repository(args):
@@ -485,18 +583,18 @@ def check_repository(args):
 
     results = [item for language in checks.values() for item in language.items()]
     status = "failed" if any(check["status"] == "failed" for _, check in results) else "ok"
-    for _, check in results:
+    for name, check in results:
         for mutant in check.get("mutants") or []:
             print(describe(mutant))
         for finding in check.get("findings") or []:
-            print(f"{finding['file']}:{finding['line']}:{finding['column']} usetesting: {finding['message']}")
+            print(f"{finding['file']}:{finding['line']}:{finding['column']} {name}: {finding['message']}")
     for reason in dict.fromkeys(check["reason"] for _, check in results if check["status"] == "failed"):
         print(reason)
     for note in notes:
         print(note)
-    kind = "checkable Go files" if notes else "Go files"
+    kind = "checkable Go or Python files" if notes else "Go or Python files"
     nothing = f"no {kind}" if args.full else f"no {kind} changed"
-    summary = summarise(status, results) if results else nothing
+    summary = summarise(status, checks) if results else nothing
     if notes:
         summary += f"; {len(notes)} gap{plural(len(notes))} in what was checked, see above"
     print(f"quality ({scope}): {summary}")
