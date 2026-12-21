@@ -705,6 +705,18 @@ class PythonTests(Harness):
         args = self.calls("ruff")[0]["args"]
         self.assertEqual(args[args.index("--") + 1:], ["./tests/test_odd\rname.py"])
 
+    def test_name_ruff_cannot_report_exactly_is_not_a_clean_result(self):
+        # Ruff would report the second name as the first.
+        self.write("test_\ufffd.py", "a = 1\n")
+        self.write(os.fsdecode(b"test_\xff.py"), "a = 1\n")
+        for args in ((), ("--full",)):
+            with self.subTest(args=args):
+                result = self.quality(*args, status=1)
+
+                lint = result.report["checks"]["python"]["ruff"]
+                self.assertEqual((lint["status"], lint["findings"]), ("failed", None))
+                self.assertIn("name is not UTF-8", result.stdout)
+
     def test_diagnostic_span_that_is_not_in_the_file_is_not_a_clean_result(self):
         self.write("tests/test_age.py", "a = 1\nb = 2\n")
         name = str(self.repo.resolve() / "tests/test_age.py")
@@ -964,7 +976,7 @@ class RealRuffTests(unittest.TestCase):
     def test_name_that_is_not_utf8_is_not_a_clean_result(self):
         for args in ((), ("--full",)):
             with self.subTest(args=args):
-                result = self.lint({os.fsdecode(b"test_\xff.py"): self.BROAD}, *args)
+                result = self.lint({"test_\ufffd.py": b"a = 1\n", os.fsdecode(b"test_\xff.py"): self.BROAD}, *args)
 
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assertNotIn(b"ruff: 0 findings", result.stdout)

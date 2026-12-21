@@ -448,6 +448,11 @@ def check_go(repo, files, base, lint_tags, deadline):
     return {name: checks[name] for name in order if name in checks}, skipped + notes
 
 
+def printable(name):
+    """A name that can be written out, also when it is not UTF-8."""
+    return name.encode(errors="surrogateescape").decode(errors="backslashreplace")
+
+
 def is_python_test(name):
     path = Path(name)
     return (path.name == "conftest.py" or path.name.startswith("test_") or path.stem.endswith("_test")
@@ -466,6 +471,10 @@ def ruff_check(repo, tests, unread, base, deadline):
             raise NotRun("no test files could be linted")
         raise NotRun("no test files" if base is None else "no test files changed")
     path = require("ruff", repo, deadline)
+    # Ruff writes names as UTF-8, so it would report a name that is not under one that another file can have.
+    unnamed = [name for name in tests if name.encode(errors="replace") != name.encode(errors="surrogateescape")]
+    if unnamed:
+        raise CheckFailed("ruff", f"ruff cannot check a file whose name is not UTF-8: {', '.join(map(printable, unnamed))}")
     # --isolated: as with golangci-lint, the repository's own settings do not change what is checked.
     result = run(
         [path, "check", "--isolated", "--no-cache", "--select", "PT", "--ignore", "PT018",
