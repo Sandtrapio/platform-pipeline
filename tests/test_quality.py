@@ -887,6 +887,22 @@ class PythonTests(Harness):
         self.assertIn("ran out of time", result.stdout)
         self.assertIsNone(result.report["checks"]["python"]["ruff"]["findings"])
 
+    def test_results_processed_past_the_time_limit_are_not_a_clean_result(self):
+        self.change()
+        self.ruff(ruff_finding(str(self.repo.resolve() / "tests/test_age.py"), 1))
+        # Ruff is in time. Reading its answer, which is made slow here, is not.
+        slow = (
+            "import json, runpy, sys, time; read = json.loads; "
+            "json.loads = lambda *a, **k: (time.sleep(4), read(*a, **k))[1]; "
+            "sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name='__main__')"
+        )
+        for args in ((), ("--full",)):
+            with self.subTest(args=args):
+                result = self.quality("--timeout", "3", *args, status=1, command=("-c", slow))
+
+                self.assertIn("ran out of time", result.stdout)
+                self.assertIsNone(result.report["checks"]["python"]["ruff"]["findings"])
+
     def test_slow_mutation_run_cannot_cost_the_python_lint_result(self):
         self.change()
         self.write("big.go", SOURCE)

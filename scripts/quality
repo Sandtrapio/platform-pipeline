@@ -33,6 +33,11 @@ class Deadline:
         self.limit = limit
         self.at = time.monotonic() + limit
 
+    def check(self, tool):
+        """Fail if the time is up, for work done here and not in a tool that run() can stop."""
+        if time.monotonic() > self.at:
+            raise CheckFailed(tool, f"{tool} ran out of time (limit {self.limit:g} seconds)")
+
 
 class NotRun(Exception):
     """There was nothing for a check to do."""
@@ -528,6 +533,7 @@ def ruff_check(repo, tests, base, deadline):
         if result.returncode != 0:
             raise ValueError
         for entry in expect(json.loads(result.stdout), list):
+            deadline.check("ruff")
             file = from_root(repo, repo, expect(entry["filename"], str))
             code, message = expect(entry["code"], str), expect(entry["message"], str)
             # Ruff reports a file it cannot read or parse as a finding, and checks none of its rules.
@@ -548,6 +554,7 @@ def ruff_check(repo, tests, base, deadline):
         warnings = "\n".join(result.stderr.strip().splitlines()[-15:])
         raise CheckFailed("ruff", f"ruff warned, so it may not have checked everything:\n{warnings}")
     if base is None:
+        deadline.check("ruff")
         return {"findings": [finding for _, finding in entries]}
     # None, for an untracked file or one Git numbers differently, lists every finding in it.
     changed = {
@@ -555,10 +562,13 @@ def ruff_check(repo, tests, base, deadline):
         for file in {finding["file"] for _, finding in entries}
     }
     # A rule can point at the first line of a block when the change is further down in it.
-    return {"findings": [
-        finding for end, finding in entries
-        if changed[finding["file"]] is None or any(finding["line"] <= n <= end for n in changed[finding["file"]])
-    ]}
+    findings = []
+    for end, finding in entries:
+        deadline.check("ruff")
+        if changed[finding["file"]] is None or any(finding["line"] <= n <= end for n in changed[finding["file"]]):
+            findings.append(finding)
+    deadline.check("ruff")
+    return {"findings": findings}
 
 
 def check_python(repo, files, base, lint_tags, deadline):
