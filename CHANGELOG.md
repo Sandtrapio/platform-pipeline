@@ -9,6 +9,8 @@
 - `ci.yml`: new `skip-docs-only` input (default `false`) skips `lint`, `build` and `unit-test` when every changed file is documentation, and `docs-patterns` (default `**/*.md`) says what documentation is. Paths under `.github/` never count. It covers pull requests; `skip-docs-only-on-push` (default `false`) adds default-branch pushes, which can hide an earlier failed push. A new `ci / changes` job does the detection; it shows as skipped for callers that do not opt in. See [Documentation-only changes](docs/CONSUMER_GUIDE.md#documentation-only-changes).
   - Existing callers need no change. Opt in only after your pin declares the input.
   - Like the draft skip below, it is in `v2` and not in `v1`.
+- `ci.yml`: new `run-only-patterns` input (default empty) runs `lint`, `build` and `unit-test` on a pull request only when a changed file matches one of the globs. Paths under `.github/` always match. Other events, and changes that cannot be determined, run the jobs. A skipped job reports as passed, including as a required status check. It uses the same `ci / changes` job. See [Runs only when given paths change](docs/CONSUMER_GUIDE.md#runs-only-when-given-paths-change).
+  - Existing callers need no change. Pass it only after your pin declares the input.
 
 ### Changed (defaults)
 

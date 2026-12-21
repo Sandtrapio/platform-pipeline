@@ -64,8 +64,9 @@ class Repository:
         self.git("merge", "--quiet", "--no-ff", "-m", "merge", "topic")
         return {"pull_request": {"base": {"sha": base}, "head": {"sha": head}}}
 
-    def detect(self, event_name, event, patterns="**/*.md", ref="refs/heads/main", checkout=None):
-        """Run the detector and return its `docs-only` output, or None if it wrote none."""
+    def detect(self, event_name, event, patterns="**/*.md", ref="refs/heads/main", checkout=None,
+               run_only="", output_name="docs-only"):
+        """Run the detector and return one of its outputs, or None if it wrote none."""
         checkout = checkout or self.root
         script, payload, output = (
             self.scratch / name for name in ("detect.py", "event.json", "output")
@@ -91,10 +92,11 @@ class Repository:
                 "GITHUB_REF": ref,
                 "GITHUB_OUTPUT": str(output),
                 "DOCS_PATTERNS": patterns,
+                "RUN_ONLY_PATTERNS": run_only,
             },
         )
         values = dict(line.split("=", 1) for line in output.read_text().splitlines())
-        return values.get("docs-only")
+        return values.get(output_name)
 
 
 class PullRequestTests(unittest.TestCase):
@@ -207,6 +209,80 @@ class PullRequestTests(unittest.TestCase):
         for event_name in ("workflow_dispatch", "schedule", "merge_group", "pull_request_target"):
             with self.subTest(event_name=event_name):
                 self.assertEqual(self.repo.detect(event_name, event), "false")
+
+
+class RunOnlyPatternTests(unittest.TestCase):
+    PATTERNS = "tools/**\nMakefile"
+
+    def setUp(self):
+        self.repo = Repository(self)
+        self.repo.commit({"README.md": "readme\n", "app.py": "print(1)\n"})
+
+    def matched(self, *commits, patterns=PATTERNS):
+        event = self.repo.pull_request(*commits)
+        return self.repo.detect(
+            "pull_request", event, run_only=patterns, output_name="run-only-matched"
+        )
+
+    def test_a_pull_request_that_touches_none_of_the_paths_is_not_matched(self):
+        self.assertEqual(self.matched({"app.py": "print(2)\n", "lib/Makefile": "x\n"}), "false")
+
+    def test_one_matching_file_among_others_is_a_match(self):
+        for path in ("tools/deep/run.py", "Makefile"):
+            with self.subTest(path=path):
+                self.setUp()
+                self.assertEqual(self.matched({"app.py": "2\n"}, {path: "x\n"}), "true")
+
+    def test_a_change_under_github_always_matches(self):
+        for path in (".github/workflows/ci.yml", "sub/.github/a"):
+            with self.subTest(path=path):
+                self.setUp()
+                self.assertEqual(self.matched({path: "x\n"}), "true")
+
+    def test_leaving_the_patterns_blank_matches_everything(self):
+        for patterns in ("", "\n  \n"):
+            with self.subTest(patterns=patterns):
+                self.setUp()
+                self.assertEqual(self.matched({"app.py": "2\n"}, patterns=patterns), "true")
+
+    def test_a_change_that_cannot_be_determined_is_a_match(self):
+        self.assertEqual(self.matched({}), "true")
+        self.setUp()
+        event = self.repo.pull_request({"app.py": "2\n"})
+        event["pull_request"]["head"]["sha"] = "0" * 40
+        self.assertEqual(
+            self.repo.detect("pull_request", event, run_only="tools/**",
+                             output_name="run-only-matched"),
+            "true",
+        )
+
+    def test_only_pull_requests_are_filtered(self):
+        before = self.repo.git("rev-parse", "HEAD")
+        self.repo.commit({"app.py": "2\n"})
+        push = {"before": before, "created": False, "deleted": False, "forced": False,
+                "repository": {"default_branch": "main"}}
+        for event_name in ("push", "schedule", "workflow_dispatch"):
+            with self.subTest(event_name=event_name):
+                self.assertEqual(
+                    self.repo.detect(event_name, push, run_only="tools/**",
+                                     output_name="run-only-matched"),
+                    "true",
+                )
+
+    def test_negated_patterns_fail_the_detector_and_name_the_input(self):
+        self.assertIsNone(self.matched({"app.py": "2\n"}, patterns="**\n!docs/**"))
+        self.assertNotEqual(self.repo.result.returncode, 0)
+        self.assertIn("run-only-patterns does not support negation", self.repo.result.stderr)
+
+    def test_the_two_reports_are_independent(self):
+        event = self.repo.pull_request({"tools/README.md": "x\n"})
+        for output_name in ("docs-only", "run-only-matched"):
+            with self.subTest(output_name=output_name):
+                self.assertEqual(
+                    self.repo.detect("pull_request", event, run_only="tools/**",
+                                     output_name=output_name),
+                    "true",
+                )
 
 
 class PushTests(unittest.TestCase):

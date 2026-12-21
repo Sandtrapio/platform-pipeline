@@ -64,7 +64,7 @@ git push origin v2 --force
 
 Do not rename these job `name:` values without a major version and consumer migration:
 
-- `ci`: `lint`, `build`, `unit-test` (and `changes`, which runs only with `skip-docs-only`; do not require it in a ruleset)
+- `ci`: `lint`, `build`, `unit-test` (and `changes`, which runs only with `skip-docs-only` or `run-only-patterns`; do not require it in a ruleset). A skipped job's `name:` is not evaluated, so these names must stay literal: with an expression, a skipped check is reported under the expression's text (`ci / inputs.test-job-name`)
 - `security`: `secrets`, `dependencies`, `iac` (`sast` was removed in v1 because CodeQL cannot run on private repos without GitHub Advanced Security)
 - `release`: `artifact`
 

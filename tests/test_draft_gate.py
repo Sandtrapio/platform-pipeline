@@ -128,10 +128,12 @@ def evaluate(expression, contexts):
     return bool(result)
 
 
-def job_runs(job, inputs, github, detector="success", docs_only="", cancelled=False):
+def job_runs(job, inputs, github, detector="success", docs_only="", cancelled=False,
+             run_only_matched=""):
     """Whether a job starts, given the result and output of the job it needs."""
     condition = job["if"]
-    needs = {"changes": {"result": detector, "outputs": {"docs-only": docs_only}}}
+    outputs = {"docs-only": docs_only, "run-only-matched": run_only_matched}
+    needs = {"changes": {"result": detector, "outputs": outputs}}
     # Without a status function GitHub also requires success() of everything needed.
     if "needs" in job and "cancelled()" not in condition and detector != "success":
         return False
@@ -289,6 +291,71 @@ class DocumentationOnlyGateTests(unittest.TestCase):
         security = "\n".join(workflow_lines("security"))
         self.assertNotIn("docs-only", security)
         self.assertNotIn("needs:", security)
+
+
+class RunOnlyGateTests(unittest.TestCase):
+    def setUp(self):
+        self.jobs = jobs(workflow_lines("ci"))
+        self.ready = pull_request("synchronize", False)
+
+    def inputs(self, skip_docs_only=False, **more):
+        return {"run-on-draft": False, "skip-docs-only": skip_docs_only,
+                "skip-docs-only-on-push": False, "run-only-patterns": "tools/**",
+                **{name: True for name in SHARED_JOBS["ci"].values()}, **more}
+
+    def test_application_jobs_skip_only_on_a_positive_report_of_no_match(self):
+        for job in SHARED_JOBS["ci"]:
+            for detector, matched, runs in (
+                ("success", "false", False),
+                ("success", "true", True),
+                ("success", "", True),
+                ("failure", "false", True),
+                ("cancelled", "false", True),
+                ("skipped", "", True),
+            ):
+                with self.subTest(job=job, detector=detector, matched=matched):
+                    self.assertEqual(
+                        job_runs(self.jobs[job], self.inputs(), self.ready, detector,
+                                 run_only_matched=matched),
+                        runs,
+                    )
+
+    def test_either_filter_can_skip_the_jobs(self):
+        for job in SHARED_JOBS["ci"]:
+            for skip_docs_only, docs_only, matched, runs in (
+                (True, "true", "true", False),
+                (True, "false", "true", True),
+                (True, "false", "false", False),
+                # The detector also runs for run-only-patterns alone: documentation still counts.
+                (False, "true", "true", True),
+            ):
+                with self.subTest(job=job, skip=skip_docs_only, docs=docs_only, matched=matched):
+                    self.assertEqual(
+                        job_runs(self.jobs[job], self.inputs(skip_docs_only), self.ready,
+                                 docs_only=docs_only, run_only_matched=matched),
+                        runs,
+                    )
+
+    def test_the_detector_runs_on_pull_requests_when_patterns_are_given(self):
+        for (github, runs), skip_docs_only in product(EVENTS, (False, True)):
+            inputs = self.inputs(skip_docs_only)
+            with self.subTest(github=github, skip_docs_only=skip_docs_only):
+                self.assertEqual(
+                    evaluate(self.jobs["changes"]["if"], {"inputs": inputs, "github": github}),
+                    runs and github["event_name"] == "pull_request",
+                )
+
+    def test_the_patterns_are_optional_and_reach_the_detector(self):
+        declared = scalars(
+            block(workflow_lines("ci"), "on", "workflow_call", "inputs", "run-only-patterns"), 4
+        )
+        self.assertEqual(
+            (declared["type"], declared["required"], declared["default"]),
+            ("string", "false", '""'),
+        )
+        detector = "\n".join(block(workflow_lines("ci"), "jobs", "changes"))
+        self.assertIn("RUN_ONLY_PATTERNS: ${{ inputs.run-only-patterns }}", detector)
+        self.assertIn("run-only-matched: ${{ steps.detect.outputs.run-only-matched }}", detector)
 
 
 class SelfValidationTests(unittest.TestCase):

@@ -239,6 +239,33 @@ jobs:
 
 > Note: a called workflow can never get more `GITHUB_TOKEN` permission than the **caller job** grants. With top-level `permissions: {}`, every caller job must grant what the called workflow requests, even plain `contents: read` for `ci` and `security`. Otherwise GitHub rejects the run at startup with "The nested job '…' is requesting 'contents: read', but is only allowed 'none'". Grant permissions only on the jobs that need them.
 
+## Runs only when given paths change
+
+`run-only-patterns` makes a `ci.yml` call conditional on what a pull request touches: `lint`, `build` and `unit-test` run only when at least one changed file matches one of the globs. It is for a second call that covers one part of the repository:
+
+```yaml
+jobs:
+  tooling:
+    uses: Sandtrapio/platform-pipeline/.github/workflows/ci.yml@v2
+    permissions:
+      contents: read
+    with:
+      language: python
+      run-only-patterns: |
+        tools/**
+        requirements-dev.txt
+```
+
+The pinned revision must declare the input. An older one rejects the workflow. See [CHANGELOG.md](../CHANGELOG.md) for whether your pin includes it. No new permission is needed. Do not use `paths` on the caller for this: a workflow that does not start leaves required checks pending.
+
+- A skipped job [reports success](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-jobs-with-conditions), including as a required status check, as for drafts and documentation-only changes.
+- The globs follow the syntax of [`docs-patterns`](#what-counts-as-documentation), matched against the whole path from the repository root. Negation is not supported: it fails the `changes` job, and CI runs.
+- A change under a `.github` directory always counts as matching.
+- It applies to `pull_request` events, and compares what [documentation-only detection](#what-is-compared) compares. On pushes, `schedule`, `workflow_dispatch` and every other event the jobs run.
+- It fails open: the jobs run when the changed files cannot be determined, when the change is empty and when the `changes` job fails.
+- With `skip-docs-only` as well, either one can skip the jobs: a documentation-only pull request skips even if it matches, and a matching pull request that also touches documentation runs.
+- The `ci / changes` job runs for pull requests with this input, as it does with `skip-docs-only`.
+
 ## Inputs / secrets / outputs contracts
 
 ### `ci.yml`
@@ -255,6 +282,7 @@ jobs:
 | `skip-docs-only` | no | `false` | Skip the three jobs on documentation-only changes; see [Documentation-only changes](#documentation-only-changes) |
 | `skip-docs-only-on-push` | no | `false` | Also skip on default-branch pushes; see [Documentation-only pushes](#documentation-only-pushes) |
 | `docs-patterns` | no | `**/*.md` | Documentation globs, one per line |
+| `run-only-patterns` | no | `""` | On pull requests, run the three jobs only when a changed file matches; see [Runs only when given paths change](#runs-only-when-given-paths-change) |
 
 Secrets: none.
 
