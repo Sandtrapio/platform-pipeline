@@ -71,6 +71,8 @@ Caller job IDs must stay stable so rulesets can require them:
 
 With `skip-docs-only: true`, the three `ci` checks are skipped on documentation-only pull requests and report success. Default-branch pushes also need `skip-docs-only-on-push: true`. See [Documentation-only changes](docs/CONSUMER_GUIDE.md#documentation-only-changes).
 
+With `run-only-patterns`, they are also skipped, and report success, on a pull request that changes no matching path. See [Runs only when given paths change](docs/CONSUMER_GUIDE.md#runs-only-when-given-paths-change).
+
 ## Ownership split
 
 ### This shared repo owns
