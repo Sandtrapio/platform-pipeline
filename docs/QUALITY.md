@@ -72,7 +72,7 @@ quality (changed since main): 1 survived, 1 killed, 0 not covered; usetesting: 0
 | `INCOMPLETE ... not available (tool)` | That tool is missing, broke or ran out of time. **This is not a clean result.** | 1 |
 | `no Go or Python files changed` | Nothing to check. | 0 |
 
-In the JSON report, `status` is `ok` or `failed`, and `checks.go.mutation`, `checks.go.usetesting`, `checks.python.mutation` and `checks.python.ruff` each have their own `status` (`ok`, `not_run` or `failed`). When both languages changed, the summary names each. `notes` lists the gaps. A count with no result is `null`, never `0`. If Git itself runs out of time, `checks` is empty and `status` is `failed`. There is no report if the script could not start, for example outside a Git repository, or if `--full` meets a tracked file that it cannot look up.
+In the JSON report, `status` is `ok` or `failed`, and `checks.go.mutation`, `checks.go.usetesting`, `checks.python.mutation` and `checks.python.ruff` each have their own `status` (`ok`, `not_run` or `failed`). When both languages changed, the summary names each. `notes` lists the gaps. A count with no result is `null`, never `0`. If Git itself runs out of time, `checks` is empty and `status` is `failed`. There is no report if the script could not start, for example outside a Git repository, or if `--full` on Python 3.13 or older meets a tracked file that it cannot look up.
 
 ## Limits
 

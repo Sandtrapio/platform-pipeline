@@ -816,7 +816,8 @@ class PythonTests(Harness):
                     result = self.quality(*args, status=1)
 
                     # With --full, the file list that Go shares stops on a tracked file it cannot look up.
-                    if case == "staged" and args:
+                    # From Python 3.14 is_file() no longer raises there, and the run goes on.
+                    if case == "staged" and args and sys.version_info < (3, 14):
                         self.assertIsNone(result.report)
                         self.assertIn("tests/test_hidden.py", result.stderr)
                         continue
