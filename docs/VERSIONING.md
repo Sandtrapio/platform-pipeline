@@ -6,7 +6,7 @@ Consumers must pin reusable workflows so pipeline changes are intentional.
 
 | Strategy | Example | When to use |
 |----------|---------|-------------|
-| Major floating tag | `@v1` | Default for most apps; receives compatible fixes |
+| Major floating tag | `@v2` | Default for most apps; receives compatible fixes. `@v1` is frozen and receives none |
 | Immutable version tag | `@v1.2.0` | Stricter change control |
 | Commit SHA | `@<full-sha>` | Maximum reproducibility / regulated environments |
 
