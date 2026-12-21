@@ -537,9 +537,9 @@ def ruff_check(repo, tests, base, deadline):
             file = from_root(repo, repo, expect(entry["filename"], str))
             code, message = expect(entry["code"], str), expect(entry["message"], str)
             # Ruff reports a file it cannot read or parse as a finding, and checks none of its rules.
-            if not code.startswith("PT"):
-                raise CheckFailed("ruff", f"ruff could not check {file}: {message}")
-            if file not in widths or not re.fullmatch(r"PT\d{3}", code):
+            if not re.fullmatch(r"PT\d{3}", code):
+                raise CheckFailed("ruff", f"ruff could not check {file}: {code} {message}")
+            if file not in widths:
                 raise ValueError
             line, column = read_position(entry, "location", widths[file])
             end = read_position(entry, "end_location", widths[file])

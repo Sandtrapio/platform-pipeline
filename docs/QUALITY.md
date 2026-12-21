@@ -34,7 +34,9 @@ quality-check --json /tmp/q.json     # also write the result as JSON
 
 ## Python
 
-Python gets lint only: Ruff's `PT` rules without `PT018`, on changed test files. A test file is `test_*.py`, `*_test.py`, `conftest.py` or anything under a `test` or `tests` directory. A finding is listed if any line it spans changed, and the repository's own Ruff settings are ignored. In a file with a lone carriage return, or one that is a link, Git cannot say which lines changed, so all its findings are listed. Ruff reads the files and writes nothing, so no container, database or project dependency is involved.
+Python gets lint only: Ruff's `PT` rules without `PT018`, on changed test files. A test file is `test_*.py`, `*_test.py`, `conftest.py` or anything under a `test` or `tests` directory. A finding is listed if any line it spans changed, and the repository's own Ruff settings are ignored. In a file with a lone carriage return, or one that is a link, Git cannot say which lines changed, so all its findings are listed.
+
+The Python lint gives a result only if the pinned Ruff ran, every changed test file was checked, and every finding was understood, within the time limit. Otherwise it fails, with `null` findings. A file Ruff cannot be shown to have checked fails it: a name that is not UTF-8, an unreadable file, a link that does not lead to a file inside the repository, a file Ruff cannot parse, or anything Ruff writes to stderr. Ruff reads the files and writes nothing, so no container, database or project dependency is involved.
 
 **No mutation testing is run for Python.** The output says so; it never reports a count.
 
@@ -88,5 +90,6 @@ These are about Go, except as said.
 - The run executes the repository's tests in the working tree, so files those tests leave behind stay there. Check `git status` before committing.
 - A `.gremlins.yaml` in the repository still applies. Its excluded files are reported as a gap, and a configured dry run fails. Mutator types it turns off are not reported.
 - Mutation uses at most six workers with one CPU each.
-- Python: only test files are linted, and a change to other `.py` files is not checked at all. A changed test path that does not lead to a file inside the repository (a broken link, or a link out of it) is reported as a gap.
-- Python: a change that only deletes lines, such as removing `match=` from a `pytest.raises`, is not reported until `--full`. One test file that Ruff cannot parse fails the whole Python lint, as code that does not compile does for Go. So does anything Ruff writes to stderr, because a skipped file is reported only there: a malformed `# noqa` comment, which Ruff warns about, has to be fixed before the lint gives a result.
+- Python: only test files are linted, and a change to other `.py` files is not checked at all.
+- Python: 0 findings means none on the changed lines. A change can cause a finding on a line it did not touch, which shows only with `--full`: deleting `match=` from a `pytest.raises`, or editing one `parametrize` value so that a later one duplicates it (`PT014`).
+- Python: one test file that cannot be checked fails the whole Python lint, as code that does not compile does for Go. That includes a malformed `# noqa` comment, which Ruff warns about on stderr.
