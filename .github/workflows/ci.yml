@@ -58,11 +58,6 @@ on:
         required: false
         type: boolean
         default: true
-      test-job-name:
-        description: "Name of the unit-test job, so the check reads '<caller job> / <name>'"
-        required: false
-        type: string
-        default: "unit-test"
       lint-command:
         description: "Override lint command (empty = language default)"
         required: false
@@ -420,7 +415,7 @@ jobs:
           ${{ inputs.build-command }}
 
   unit-test:
-    name: ${{ inputs.test-job-name }}
+    name: unit-test
     needs: changes
     # !cancelled() keeps the job running when detection is skipped or fails.
     if: ${{ !cancelled() && inputs.enable-unit-test && (inputs.run-on-draft || github.event.pull_request.draft != true) && (needs.changes.result != 'success' || needs.changes.outputs.docs-only != 'true') }}

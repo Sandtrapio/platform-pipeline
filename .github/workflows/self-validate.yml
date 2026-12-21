@@ -81,6 +81,7 @@ jobs:
           set -euo pipefail
           grep -q "name: lint" .github/workflows/ci.yml
           grep -q "name: build" .github/workflows/ci.yml
+          grep -q "name: unit-test" .github/workflows/ci.yml
           grep -q "name: changes" .github/workflows/ci.yml
           grep -q "name: secrets" .github/workflows/security.yml
           grep -q "name: dependencies" .github/workflows/security.yml
@@ -141,7 +142,6 @@ jobs:
     with:
       language: node
       working-directory: tests/fixtures/node
-      test-job-name: node-test
 
   security:
     uses: ./.github/workflows/security.yml
