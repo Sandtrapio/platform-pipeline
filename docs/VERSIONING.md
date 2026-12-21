@@ -20,13 +20,13 @@ jobs:
 
 ## How maintainers of this repo version releases
 
-**Required before any production consumer adoption:** publish at least one `v1.x.y` tag and float `v1`. Until that exists, consumers have no supported pin.
+`v1` is frozen at `bfa08a4`. It has neither the draft pull request skip nor the docs-only skip. Releases from `main` are `v2`.
 
 1. Land changes on `main` via PR.
-2. Before moving `v1`, complete every release gate in the [changelog](../CHANGELOG.md) for the changes being released.
+2. Before moving `v2`, complete every release gate in the [changelog](../CHANGELOG.md) for the changes being released.
 3. Tag releases:
-   - `v1.x.y` for each release
-   - Move floating major tag `v1` to the new release commit
+   - `v2.x.y` for each release
+   - Move floating major tag `v2` to the new release commit
 4. Publish release notes describing breaking vs compatible changes.
 
 ### Suggested commands (repo admin)
@@ -34,15 +34,15 @@ jobs:
 ```bash
 # After merge to main
 git checkout main && git pull origin main
-git tag -a v1.0.0 -m "platform-pipeline v1.0.0"
-git push origin v1.0.0
+git tag -a v2.0.0 -m "platform-pipeline v2.0.0"
+git push origin v2.0.0
 
-# Float major tag v1 to this release
-git tag -f v1 v1.0.0
-git push origin v1 --force
+# Float major tag v2 to this release
+git tag -f v2 'v2.0.0^{}'
+git push origin v2 --force
 ```
 
-> Forcing `v1` is intentional for a floating major. Protect `main`; do not force-push commits on `main`.
+> Forcing `v2` is intentional for a floating major. Do not move `v1`. Protect `main`; do not force-push commits on `main`.
 
 ## Compatibility policy (v1)
 
@@ -70,9 +70,6 @@ Do not rename these job `name:` values without a major version and consumer migr
 
 ## Private repository access
 
-`platform-pipeline` is private. Callers can use `uses: Sandtrapio/platform-pipeline/...` only if:
+`platform-pipeline` is private. On this repository, **Settings → Actions → General → Access** is set to allow repositories in the Sandtrapio organization. That shares its workflows with every eligible private repository in the organization; individual repositories cannot be picked there. Public repositories cannot call them.
 
-1. The calling repository is allowed to access Actions/workflows in this repository, and
-2. The actor/token running the workflow can read this repository.
-
-For a personal account private repo, ensure consumer repos under the same owner (or collaborators with access) can read `platform-pipeline`. For an organization, configure **Actions → General → Access** on this repository to allow other repositories to use its workflows.
+The caller's own Actions policy must also allow reusable workflows from this repository. The people who trigger a run need no direct read access here: GitHub gives the run a scoped token. Anyone who can read the caller's run logs, including outside collaborators, can see what the shared workflows print.

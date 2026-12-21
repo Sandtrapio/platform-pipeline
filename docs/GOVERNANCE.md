@@ -28,7 +28,7 @@ These settings are **not claimed to exist** until an org/repo admin configures t
 On `Sandtrapio/platform-pipeline` (repo admin):
 
 1. **Settings → Actions → General → Access**
-2. Allow access from other repositories owned by the same user/org (or specific repos such as `infrabuilder`).
+2. Choose **Accessible from repositories in the 'Sandtrapio' organization**. This covers every eligible private repository in the organization, not a chosen list. See [VERSIONING.md](VERSIONING.md#private-repository-access).
 
 Without this, consumer `uses: Sandtrapio/platform-pipeline/...` calls fail.
 

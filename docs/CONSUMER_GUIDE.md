@@ -93,17 +93,17 @@ A skipped job [reports success](https://docs.github.com/en/actions/how-tos/write
 
 Pass `run-on-draft: true` to each shared workflow that should run on drafts. It takes effect only when both are true:
 
-- The pinned revision declares the input. An older revision, including `v1` at `b5c04c6`, rejects the workflow because the input is unknown. Add the event types first, and pass the input once your pin supports it.
+- The pinned revision declares the input. An older revision, including `v1`, rejects the workflow because the input is unknown. Add the event types first, and pass the input once your pin supports it.
 - The caller invokes the job on drafts. A condition such as `if: github.event.pull_request.draft != true` on the calling job skips it whatever `run-on-draft` says.
 
 ## Documentation-only changes
 
-`ci.yml` can skip `lint`, `build` and `unit-test` when every changed file is documentation. It is off by default. Turn it on in the caller:
+`ci.yml` can skip `lint`, `build` and `unit-test` when every changed file is documentation. It is off by default, and is a `v2` input: `v1` rejects it, as it does `run-on-draft`. Turn it on in the caller:
 
 ```yaml
 jobs:
   ci:
-    uses: Sandtrapio/platform-pipeline/.github/workflows/ci.yml@v1
+    uses: Sandtrapio/platform-pipeline/.github/workflows/ci.yml@v2
     permissions:
       contents: read
     with:
@@ -210,7 +210,7 @@ jobs:
 
   deploy-staging:
     needs: [build-image]
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')
     uses: Sandtrapio/platform-pipeline/.github/workflows/deploy.yml@v1
     with:
       environment: staging
@@ -218,6 +218,9 @@ jobs:
       image-digest: ${{ needs.build-image.outputs.image-digest }}
       deploy-command: ./scripts/deploy.sh staging
     secrets: inherit
+    permissions:
+      contents: read
+      packages: read
 
   deploy-production:
     needs: [build-image, deploy-staging]
@@ -229,6 +232,9 @@ jobs:
       image-digest: ${{ needs.build-image.outputs.image-digest }}
       deploy-command: ./scripts/deploy.sh production
     secrets: inherit
+    permissions:
+      contents: read
+      packages: read
 ```
 
 > Note: a called workflow can never get more `GITHUB_TOKEN` permission than the **caller job** grants. With top-level `permissions: {}`, every caller job must grant what the called workflow requests, even plain `contents: read` for `ci` and `security`. Otherwise GitHub rejects the run at startup with "The nested job '…' is requesting 'contents: read', but is only allowed 'none'". Grant permissions only on the jobs that need them.

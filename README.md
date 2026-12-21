@@ -76,7 +76,7 @@ Before committing Go changes, an agent can run `scripts/quality` in the reposito
 
 ## Releasing this repository
 
-After changes merge to `main`, publish `v1.x.y` and move floating `v1` as described in [docs/VERSIONING.md](docs/VERSIONING.md). Consumers should not pin `@main` for production.
+After changes merge to `main`, publish `v2.x.y` and move floating `v2` as described in [docs/VERSIONING.md](docs/VERSIONING.md). Consumers should not pin `@main` for production.
 
 ## Validation in this repository
 
