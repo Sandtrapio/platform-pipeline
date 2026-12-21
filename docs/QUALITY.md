@@ -36,7 +36,7 @@ quality-check --json /tmp/q.json     # also write the result as JSON
 
 Python gets lint only: Ruff's `PT` rules without `PT018`, on changed test files. A test file is `test_*.py`, `*_test.py`, `conftest.py` or anything under a `test` or `tests` directory. A finding is listed if any line it spans changed, and the repository's own Ruff settings are ignored. In a file with a lone carriage return, or one that is a link, Git cannot say which lines changed, so all its findings are listed.
 
-The Python lint gives a result only if the pinned Ruff ran, every changed test file was checked, and every finding was understood, within the time limit. Otherwise it fails, with `null` findings. A file Ruff cannot be shown to have checked fails it: a name that is not UTF-8, an unreadable file, a link that does not lead to a file inside the repository, a file Ruff cannot parse, or anything Ruff writes to stderr. Ruff reads the files and writes nothing, so no container, database or project dependency is involved.
+The Python lint gives a result only if the pinned Ruff ran, every changed test file was checked, and every finding was understood, within the time limit. Otherwise it fails, with `null` findings. A file Ruff cannot be shown to have checked fails it: a name that is not UTF-8, an unreadable file, a directory that Git cannot open (so a test file in it may be missing), a link that does not lead to a file inside the repository, a file Ruff cannot parse, or anything Ruff writes to stderr. So does a finding for a rule that Ruff 0.17.8 does not enable. Ruff reads the files and writes nothing, so no container, database or project dependency is involved.
 
 **No mutation testing is run for Python.** The output says so; it never reports a count.
 
