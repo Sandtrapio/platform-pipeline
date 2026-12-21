@@ -5,6 +5,7 @@
 ### Added
 
 - `scripts/quality`: an advisory local check for Go test quality (Gremlins mutation testing and the `usetesting` lint rule), run by hand or by an agent. No workflow, check name or caller changes. See [docs/QUALITY.md](docs/QUALITY.md).
+- `scripts/quality`: Python test lint (Ruff's `PT` rules without `PT018`) on changed test files. No Python mutation testing: the output says `not run`. A repository that changes Python test files now needs Ruff 0.17.8 on `PATH`, and "no Go files changed" now reads "no Go or Python files changed".
 - `ci.yml`: new `skip-docs-only` input (default `false`) skips `lint`, `build` and `unit-test` when every changed file is documentation, and `docs-patterns` (default `**/*.md`) says what documentation is. Paths under `.github/` never count. It covers pull requests; `skip-docs-only-on-push` (default `false`) adds default-branch pushes, which can hide an earlier failed push. A new `ci / changes` job does the detection; it shows as skipped for callers that do not opt in. See [Documentation-only changes](docs/CONSUMER_GUIDE.md#documentation-only-changes).
   - Existing callers need no change. Opt in only after your pin declares the input.
   - Like the draft skip below, it is in `v2` and not in `v1`.
