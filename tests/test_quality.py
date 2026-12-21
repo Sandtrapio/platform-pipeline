@@ -847,6 +847,34 @@ class PythonTests(Harness):
                 args_given = self.calls("ruff")[-1]["args"]
                 self.assertEqual(args_given[args_given.index("--") + 1:], ["./test_api.py/test_ok.py"])
 
+    def test_test_file_that_git_leaves_out_of_its_lists_without_a_word_is_still_linted(self):
+        self.write("tests/test_left_out.py", "a = 1\n")
+        real = os.readlink(self.tools / "git")
+        (self.tools / "git").unlink()
+        (self.tools / "git").write_text(
+            f'#!/bin/sh\ncase "$*" in *--ignored*) ;; *--others*) exit 0;; esac\nexec {real} "$@"\n'
+        )
+        (self.tools / "git").chmod(0o755)
+        for args in ((), ("--full",)):
+            with self.subTest(args=args):
+                self.quality(*args)
+
+                given = self.calls("ruff")[-1]["args"]
+                self.assertEqual(given[given.index("--") + 1:], ["./tests/test_left_out.py"])
+
+    @unittest.skipIf(os.geteuid() == 0, "root can open any directory")
+    def test_ignored_directory_is_not_opened(self):
+        self.write(".gitignore", "data/\n")
+        self.write("data/test_x.py", "a = 1\n")
+        self.write("tests/test_age.py", "a = 1\n")
+        (self.repo / "data").chmod(0)
+        self.addCleanup((self.repo / "data").chmod, 0o755)
+
+        self.quality()
+
+        given = self.calls("ruff")[0]["args"]
+        self.assertEqual(given[given.index("--") + 1:], ["./tests/test_age.py"])
+
     def assert_no_mutation_claim(self, result):
         mutation = result.report["checks"]["python"]["mutation"]
         self.assertEqual(mutation["status"], "not_run")

@@ -355,39 +355,19 @@ def write_report(path, report):
         path.write_text(json.dumps(report, indent=2) + "\n")
 
 
-def list_names(repo, deadline, unlisted, *args):
-    """The names a Git command lists. What it says it could not list is added to unlisted."""
-    # core.safecrlf: a warning about line endings is not about a missing name.
-    result = run(["git", "-c", "core.safecrlf=false", *args], repo, deadline, errors="surrogateescape")
-    if result.returncode != 0:
-        raise ValueError(f"git {args[0]} failed: {result.stderr.strip()}")
-    # Git exits 0 when it cannot open a directory, and only this says so.
-    if unlisted is not None and result.stderr.strip():
-        unlisted.append(printable(result.stderr.strip()))
-    return [name for name in result.stdout.split("\0") if name]
+def changed_files(repo, base, deadline):
+    tracked = git(repo, deadline, "diff", "-z", "--name-only", "--merge-base", base)
+    untracked = git(repo, deadline, "ls-files", "-z", "--others", "--exclude-standard")
+    return [name for name in (tracked + untracked).split("\0") if name]
 
 
-def is_gone(path):
-    """Whether there is nothing at a path. One that cannot be looked up is not gone."""
-    try:
-        path.lstat()
-    except (FileNotFoundError, NotADirectoryError):
-        return True
-    except OSError:
-        return False
-    return False
-
-
-def changed_files(repo, base, deadline, unlisted=None):
+def all_files(repo, deadline):
+    listed = git(repo, deadline, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
+    # Links stay, wherever they lead, so that a check can say it did not read one. Submodules do not.
     return [
-        *list_names(repo, deadline, unlisted, "diff", "-z", "--name-only", "--merge-base", base),
-        *list_names(repo, deadline, unlisted, "ls-files", "-z", "--others", "--exclude-standard"),
+        name for name in listed.split("\0")
+        if name and os.path.lexists(repo / name) and ((repo / name).is_symlink() or not (repo / name).is_dir())
     ]
-
-
-def all_files(repo, deadline, unlisted):
-    listed = list_names(repo, deadline, unlisted, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
-    return [name for name in listed if not is_gone(repo / name)]
 
 
 def attempt(check, tool, fields, *args):
@@ -437,7 +417,7 @@ def build_notes(repo, modules, lint_tags, deadline):
     return notes
 
 
-def check_go(repo, files, base, lint_tags, deadline, unlisted):
+def check_go(repo, files, base, lint_tags, deadline):
     # Of the whole repository, only what is there to read: not a link to a directory or one that cannot be looked up.
     if base is None:
         files = [name for name in files if os.path.lexists(repo / name) and not os.path.isdir(repo / name)]
@@ -535,11 +515,71 @@ def read_position(entry, field, widths):
     return row, column
 
 
-def ruff_check(repo, tests, unlisted, base, deadline):
+def test_files(repo, deadline):
+    """Every Python test file in the working tree. It is walked, not asked of Git, which can leave files out."""
+    def listed(*args):
+        return [name for name in git(repo, deadline, "ls-files", "-z", *args).split("\0") if name]
+
+    # Whatever is missing from these two lists is checked anyway.
+    ignored = {name.rstrip("/") for name in listed("--others", "--ignored", "--exclude-standard", "--directory")}
+    tracked = {parent.as_posix() for name in listed() for parent in Path(name).parents}
+    tests, directories = [], [""]
+    while directories:
+        deadline.check("ruff")
+        directory = directories.pop()
+        try:
+            with os.scandir(repo / directory) as entries:
+                for entry in entries:
+                    name = f"{directory}/{entry.name}" if directory else entry.name
+                    if entry.name == ".git" or name in ignored:
+                        continue
+                    if not entry.is_dir(follow_symlinks=False):
+                        if name.endswith(".py") and is_python_test(name):
+                            tests.append(name)
+                    # Not another repository, such as a submodule, unless this one tracks files in it.
+                    elif name in tracked or not os.path.lexists(repo / name / ".git"):
+                        directories.append(name)
+        except OSError as error:
+            raise CheckFailed("ruff", f"ruff cannot check {printable(directory) or '.'}: {error.strerror}")
+    return sorted(tests)
+
+
+def differing(repo, base, names, deadline):
+    """The names whose file is not shown to be the same as in base."""
+    committed = {}
+    for record in git(repo, deadline, "ls-tree", "-r", "-z", "--full-tree", base).split("\0"):
+        if record:
+            meta, name = record.split("\t", 1)
+            committed[name] = meta.split()[0::2]
+    changed, readable = [], []
+    for name in names:
+        mode, blob = committed.get(name, (None, None))
+        path = repo / name
+        try:
+            if mode == "120000" and path.is_symlink():
+                if os.readlink(path) != git(repo, deadline, "cat-file", "blob", blob):
+                    changed.append(name)
+            elif mode in ("100644", "100755") and not path.is_symlink():
+                # A file that cannot be read is not shown to be the same, so the lint gets it and says so.
+                path.read_bytes()
+                readable.append((name, blob))
+            else:
+                changed.append(name)
+        except OSError:
+            changed.append(name)
+    for start in range(0, len(readable), 500):
+        batch = readable[start:start + 500]
+        # hash-object converts line endings as a commit would.
+        hashes = git(repo, deadline, "hash-object", "--", *(name for name, _ in batch)).split()
+        changed += [name for (name, blob), found in zip(batch, hashes) if blob != found]
+    return sorted(changed)
+
+
+def ruff_check(repo, base, deadline):
     """Lint the test files. There is a result only if each one is shown to have been checked."""
-    if unlisted:
-        missing = "\n".join(unlisted)
-        raise CheckFailed("git", f"git could not list every file, so a test file may be missing:\n{missing}")
+    tests = test_files(repo, deadline)
+    if base is not None:
+        tests = differing(repo, base, tests, deadline)
     if not tests:
         raise NotRun("no test files" if base is None else "no test files changed")
     contents, unchecked = {}, []
@@ -603,19 +643,16 @@ def ruff_check(repo, tests, unlisted, base, deadline):
     return {"findings": findings}
 
 
-def check_python(repo, files, base, lint_tags, deadline, unlisted):
-    # A deleted file leaves nothing to check, also when a directory has taken its name; a link is a file to
-    # check wherever it leads. A merge conflict lists a file more than once.
-    tests = [
-        name for name in dict.fromkeys(files)
-        if is_python_test(name) and not is_gone(repo / name)
-        and (os.path.islink(repo / name) or not os.path.isdir(repo / name))
-    ]
+def check_python(repo, files, base, lint_tags, deadline):
     fields = ("survived", "killed", "not_covered", "no_verdict", "mutants")
+    lint = attempt(ruff_check, "ruff", ("findings",), repo, base, deadline)
+    # The lint finds its own test files; files says only whether any Python changed.
+    if lint["status"] == "not_run" and not files:
+        return {}, []
     return {
         # Said outright, with no counts: nothing was mutated, which is not the same as nothing surviving.
         "mutation": {"status": "not_run", "reason": "not done for Python", **dict.fromkeys(fields)},
-        "ruff": attempt(ruff_check, "ruff", ("findings",), repo, tests, unlisted, base, deadline),
+        "ruff": lint,
     }, []
 
 
@@ -654,20 +691,19 @@ def summarise_language(parts, checks):
 def check_repository(args):
     deadline = Deadline(args.timeout)
     repo = Path(git(Path.cwd(), deadline, "rev-parse", "--show-toplevel").strip())
-    unlisted = []
     if args.full:
-        base, scope, files = None, "whole repository", all_files(repo, deadline, unlisted)
+        base, scope, files = None, "whole repository", all_files(repo, deadline)
     else:
         name = default_branch(repo, deadline)
         base = git(repo, deadline, "merge-base", name, "HEAD").strip()
-        scope, files = f"changed since {name}", changed_files(repo, base, deadline, unlisted)
+        scope, files = f"changed since {name}", changed_files(repo, base, deadline)
 
     checks, notes = {}, []
     for language, (suffix, check) in LANGUAGES.items():
         sources = [name for name in files if name.endswith(suffix)]
-        # A test file that Git could not list is not in sources, so Python is checked for that too.
-        if sources or (unlisted and language == "python"):
-            results, more = check(repo, sources, base, args.lint_tags, deadline, unlisted)
+        # Python looks for its test files itself, whatever Git lists.
+        if sources or language == "python":
+            results, more = check(repo, sources, base, args.lint_tags, deadline)
             if results:
                 checks[language] = results
             notes += more
