@@ -25,6 +25,7 @@ if "--version" in args:
     sys.exit(plan.get("version_exit", 0))
 if "--show-settings" in args:
     print(plan.get("settings", "linter.rules.enabled = [\\n\\ta (PT011),\\n\\tb (PT012),\\n]"))
+    sys.stderr.write(plan.get("settings_stderr", ""))
     sys.exit(plan.get("settings_exit", 0))
 with open(__file__ + ".calls", "a") as calls:
     calls.write(json.dumps({{"args": args, "cwd": os.getcwd()}}) + "\\n")
@@ -981,6 +982,14 @@ class PythonTests(Harness):
                 result = self.quality("--timeout", "10", *args, status=1)
 
                 self.assertIsNone(result.report["checks"]["python"]["ruff"]["findings"])
+
+    def test_warning_while_ruff_lists_its_rules_is_not_a_clean_result(self):
+        self.change()
+        self.ruff(settings_stderr="warning: could not load settings\n")
+
+        result = self.quality(status=1)
+
+        self.assertIsNone(result.report["checks"]["python"]["ruff"]["findings"])
 
     def assert_no_mutation_claim(self, result):
         mutation = result.report["checks"]["python"]["mutation"]

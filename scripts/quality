@@ -578,7 +578,7 @@ def enabled_rules(command, file, repo, deadline):
     result = run([*command, "--show-settings", "--", file], repo, deadline)
     listed = re.search(r"^linter\.rules\.enabled = \[(.*?)^\]", result.stdout, re.MULTILINE | re.DOTALL)
     rules = set(re.findall(r"\((PT\d+)\)", listed.group(1))) if listed else set()
-    if result.returncode != 0 or not rules:
+    if result.returncode != 0 or result.stderr.strip() or not rules:
         raise CheckFailed("ruff", f"ruff did not say which rules are enabled:\n{output_tail(result)}")
     return rules
 
