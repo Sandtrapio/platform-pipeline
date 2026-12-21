@@ -810,8 +810,15 @@ class PythonTests(Harness):
             hidden.chmod(0)
             for args in ((), ("--full",)):
                 with self.subTest(case=case, args=args):
+                    (self.scratch / "report.json").unlink(missing_ok=True)
+
                     result = self.quality(*args, status=1)
 
+                    # With --full, the file list that Go shares stops on a tracked file it cannot look up.
+                    if case == "staged" and args:
+                        self.assertIsNone(result.report)
+                        self.assertIn("tests/test_hidden.py", result.stderr)
+                        continue
                     lint = result.report["checks"]["python"]["ruff"]
                     self.assertEqual((lint["status"], lint["findings"]), ("failed", None))
                     self.assertIn("tests", lint["reason"])
@@ -874,6 +881,14 @@ class PythonTests(Harness):
 
         given = self.calls("ruff")[0]["args"]
         self.assertEqual(given[given.index("--") + 1:], ["./tests/test_age.py"])
+
+    def test_broken_go_link_is_left_out_of_the_whole_repository_as_on_main(self):
+        self.write("tests/test_ok.py", "a = 1\n")
+        os.symlink("nowhere", self.repo / "gone.go")
+
+        result = self.quality("--full")
+
+        self.assertEqual(list(result.report["checks"]), ["python"])
 
     def assert_no_mutation_claim(self, result):
         mutation = result.report["checks"]["python"]["mutation"]

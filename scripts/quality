@@ -89,11 +89,11 @@ def require(tool, cwd, deadline):
     return path
 
 
-def run(command, cwd, deadline=None, errors="replace"):
+def run(command, cwd, deadline=None):
     """Run a command in its own process group, so that nothing it starts outlives the limit."""
     process = subprocess.Popen(
         command, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        start_new_session=True,
+        text=True, errors="replace", start_new_session=True,
     )
     try:
         timeout = None if deadline is None else max(0, deadline.at - time.monotonic())
@@ -104,10 +104,7 @@ def run(command, cwd, deadline=None, errors="replace"):
     finally:
         # Even when the leader has exited, something it started may still be running.
         stop(process)
-    # Not text mode, which turns a carriage return into a newline, even in the name of a file.
-    return subprocess.CompletedProcess(
-        command, process.returncode, stdout.decode(errors=errors), stderr.decode(errors=errors),
-    )
+    return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
 
 
 def stop(process):
@@ -129,8 +126,7 @@ def stop(process):
 
 
 def git(repo, deadline, *args):
-    # A name Git lists has to lead back to its file, also when it is not UTF-8.
-    result = run(["git", *args], repo, deadline, errors="surrogateescape")
+    result = run(["git", *args], repo, deadline)
     if result.returncode != 0:
         raise ValueError(f"git {args[0]} failed: {result.stderr.strip()}")
     return result.stdout
@@ -363,11 +359,7 @@ def changed_files(repo, base, deadline):
 
 def all_files(repo, deadline):
     listed = git(repo, deadline, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
-    # Links stay, wherever they lead, so that a check can say it did not read one. Submodules do not.
-    return [
-        name for name in listed.split("\0")
-        if name and os.path.lexists(repo / name) and ((repo / name).is_symlink() or not (repo / name).is_dir())
-    ]
+    return [name for name in listed.split("\0") if name and (repo / name).is_file()]
 
 
 def attempt(check, tool, fields, *args):
@@ -418,11 +410,6 @@ def build_notes(repo, modules, lint_tags, deadline):
 
 
 def check_go(repo, files, base, lint_tags, deadline):
-    # Of the whole repository, only what is there to read: not a link to a directory or one that cannot be looked up.
-    if base is None:
-        files = [name for name in files if os.path.lexists(repo / name) and not os.path.isdir(repo / name)]
-    if not files:
-        return {}, []
     # The tools skip these directories, but Go compiles what it imports from _ and testdata ones.
     # A file whose own name starts with _ or . is never compiled.
     skipped = [
