@@ -172,6 +172,18 @@ def jobs(lines):
     return {job: scalars(block(lines, "jobs", job), 2) for job in scalars(section, 1)}
 
 
+def check_name(workflow, job, **inputs):
+    """A job's `name:` as GitHub renders it: the literal, or one input or its default."""
+    name = jobs(workflow_lines(workflow))[job]["name"]
+    expression = re.fullmatch(r"\$\{\{ inputs\.([a-z-]+) \}\}", name)
+    if not expression:
+        return name
+    declared = scalars(
+        block(workflow_lines(workflow), "on", "workflow_call", "inputs", expression[1]), 4
+    )
+    return inputs.get(expression[1], declared["default"])
+
+
 def pull_request_types(lines):
     """Return the activity types listed on the pull_request trigger, or an empty set."""
     types = scalars(block(lines, "on", "pull_request"), 2).get("types", "")
@@ -185,7 +197,7 @@ class SharedWorkflowTests(unittest.TestCase):
             detector = {"changes"} if workflow == "ci" else set()
             self.assertEqual(set(found), set(expected_jobs) | detector, workflow)
             for job, enable_input in expected_jobs.items():
-                self.assertEqual(found[job].get("name"), job)
+                self.assertEqual(check_name(workflow, job), job)
                 self.assertIn("if", found[job], f"{workflow} / {job} is not gated")
                 enabled_values = (True, False) if enable_input else (True,)
                 for (github, runs), opt_in, enabled in product(EVENTS, (False, True), enabled_values):
@@ -207,6 +219,23 @@ class SharedWorkflowTests(unittest.TestCase):
                 self.assertEqual(declared["type"], "boolean")
                 self.assertEqual(declared["required"], "false")
                 self.assertEqual(declared["default"], "false")
+
+
+class TestJobNameTests(unittest.TestCase):
+    def test_a_caller_can_name_the_test_job(self):
+        self.assertEqual(
+            check_name("ci", "unit-test", **{"test-job-name": "integration-test"}),
+            "integration-test",
+        )
+
+    def test_the_name_is_an_optional_string(self):
+        declared = scalars(
+            block(workflow_lines("ci"), "on", "workflow_call", "inputs", "test-job-name"), 4
+        )
+        self.assertEqual(
+            (declared["type"], declared["required"], declared["default"]),
+            ("string", "false", "unit-test"),
+        )
 
 
 class DocumentationOnlyGateTests(unittest.TestCase):

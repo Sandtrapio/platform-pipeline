@@ -81,7 +81,9 @@ jobs:
           set -euo pipefail
           grep -q "name: lint" .github/workflows/ci.yml
           grep -q "name: build" .github/workflows/ci.yml
-          grep -q "name: unit-test" .github/workflows/ci.yml
+          # The test job takes its name from test-job-name, which defaults to unit-test.
+          grep -Fxq '    name: ${{ inputs.test-job-name }}' .github/workflows/ci.yml
+          grep -A4 -Ex ' {6}test-job-name:' .github/workflows/ci.yml | grep -Fxq '        default: "unit-test"'
           grep -q "name: changes" .github/workflows/ci.yml
           grep -q "name: secrets" .github/workflows/security.yml
           grep -q "name: dependencies" .github/workflows/security.yml
@@ -142,6 +144,7 @@ jobs:
     with:
       language: node
       working-directory: tests/fixtures/node
+      test-job-name: node-test
 
   security:
     uses: ./.github/workflows/security.yml
