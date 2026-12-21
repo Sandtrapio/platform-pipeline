@@ -925,6 +925,50 @@ class PythonTests(Harness):
                 self.git("update-index", f"--no-{flag}", "tests/test_age.py")
                 self.git("checkout", "--quiet", "tests/test_age.py")
 
+    def test_directory_named_git_does_not_make_another_repository_of_its_parent(self):
+        (self.repo / "tests/unit/.git").mkdir(parents=True)
+        self.write("tests/unit/test_a.py", "a = 1\n")
+        for args in ((), ("--full",)):
+            with self.subTest(args=args):
+                self.quality(*args)
+
+                given = self.calls("ruff")[-1]["args"]
+                self.assertEqual(given[given.index("--") + 1:], ["./tests/unit/test_a.py"])
+
+    def test_files_of_another_repository_are_not_linted(self):
+        self.write("tests/test_a.py", "a = 1\n")
+        for nested in ("vendored", "module"):
+            self.write(f"{nested}/test_theirs.py", "a = 1\n")
+            self.git("init", "--quiet", nested)
+        self.git("-C", "module", "add", "-A")
+        self.git("-C", "module", "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "--quiet", "-m", "i")
+        commit = subprocess.check_output(["git", "-C", self.repo / "module", "rev-parse", "HEAD"], text=True).strip()
+        self.git("update-index", "--add", "--cacheinfo", f"160000,{commit},module")
+        for args in ((), ("--full",)):
+            with self.subTest(args=args):
+                self.quality(*args)
+
+                given = self.calls("ruff")[-1]["args"]
+                self.assertEqual(given[given.index("--") + 1:], ["./tests/test_a.py"])
+
+    def test_unchanged_test_files_are_not_taken_for_changed(self):
+        cases = {
+            "committed with CRLF, then converted on commit": ("tests/test_a.py", b"a = 1\r\n"),
+            "name that is not UTF-8": (os.fsdecode(b"tests/test_\xe9.py"), b"a = 1\n"),
+            "carriage return in the name": ("tests/test_a\rb.py", b"a = 1\n"),
+        }
+        (self.repo / "tests").mkdir()
+        for case, (name, content) in cases.items():
+            (self.repo / name).write_bytes(content)
+        self.commit()
+        self.git("branch", "--quiet", "--force", "main", "HEAD")
+        self.git("config", "core.autocrlf", "true")
+
+        result = self.quality()
+
+        self.assertEqual(self.calls("ruff"), [], result.stdout)
+        self.assertIn("no Go or Python files changed", result.stdout)
+
     def assert_no_mutation_claim(self, result):
         mutation = result.report["checks"]["python"]["mutation"]
         self.assertEqual(mutation["status"], "not_run")

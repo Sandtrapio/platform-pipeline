@@ -34,7 +34,7 @@ quality-check --json /tmp/q.json     # also write the result as JSON
 
 ## Python
 
-Python gets lint only: Ruff's `PT` rules without `PT018`, on changed test files. A test file is `test_*.py`, `*_test.py`, `conftest.py` or anything under a `test` or `tests` directory. The test files are found by reading the working tree, and each is compared with the base commit. A finding is listed if any line it spans changed, and the repository's own Ruff settings are ignored. In a file with a lone carriage return, one that is a link, or an edit that Git is told to overlook (`assume-unchanged`, `skip-worktree`), Git cannot say which lines changed, so all its findings are listed.
+Python gets lint only: Ruff's `PT` rules without `PT018`, on changed test files. A test file is `test_*.py`, `*_test.py`, `conftest.py` or anything under a `test` or `tests` directory. The test files are found by reading the working tree, and each is compared with the base commit. Ignored files, submodules and other repositories inside this one are left out. A finding is listed if any line it spans changed, and the repository's own Ruff settings are ignored. In a file with a lone carriage return, one that is a link, or an edit that Git is told to overlook (`assume-unchanged`, `skip-worktree`), Git cannot say which lines changed, so all its findings are listed.
 
 The Python lint gives a result only if the pinned Ruff ran, every changed test file was checked, and every finding was understood, within the time limit. Otherwise it fails, with `null` findings. A file Ruff cannot be shown to have checked fails it: a name that is not UTF-8, an unreadable file, a directory that cannot be read and is not ignored (a test file may be in it), a link that does not lead to a file inside the repository, a file Ruff cannot parse, or anything Ruff writes to stderr. So does a finding for a rule that Ruff does not report as enabled for the run. Ruff reads the files and writes nothing, so no container, database or project dependency is involved.
 
@@ -72,7 +72,7 @@ quality (changed since main): 1 survived, 1 killed, 0 not covered; usetesting: 0
 | `INCOMPLETE ... not available (tool)` | That tool is missing, broke or ran out of time. **This is not a clean result.** | 1 |
 | `no Go or Python files changed` | Nothing to check. | 0 |
 
-In the JSON report, `status` is `ok` or `failed`, and `checks.go.mutation`, `checks.go.usetesting`, `checks.python.mutation` and `checks.python.ruff` each have their own `status` (`ok`, `not_run` or `failed`). When both languages changed, the summary names each. `notes` lists the gaps. A count with no result is `null`, never `0`. If Git itself runs out of time, `checks` is empty and `status` is `failed`. There is no report if the script could not start, for example outside a Git repository.
+In the JSON report, `status` is `ok` or `failed`, and `checks.go.mutation`, `checks.go.usetesting`, `checks.python.mutation` and `checks.python.ruff` each have their own `status` (`ok`, `not_run` or `failed`). When both languages changed, the summary names each. `notes` lists the gaps. A count with no result is `null`, never `0`. If Git itself runs out of time, `checks` is empty and `status` is `failed`. There is no report if the script could not start, for example outside a Git repository, or if `--full` meets a tracked file that it cannot look up.
 
 ## Limits
 

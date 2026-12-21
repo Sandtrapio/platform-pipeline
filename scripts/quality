@@ -85,11 +85,11 @@ def require(tool, cwd, deadline):
     return path
 
 
-def run(command, cwd, deadline=None):
+def run(command, cwd, deadline=None, text=True):
     """Run a command in its own process group, so that nothing it starts outlives the limit."""
     process = subprocess.Popen(
         command, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        text=True, errors="replace", start_new_session=True,
+        text=text, errors="replace" if text else None, start_new_session=True,
     )
     try:
         timeout = None if deadline is None else max(0, deadline.at - time.monotonic())
@@ -498,14 +498,24 @@ def read_position(entry, field, widths):
     return row, column
 
 
+def exact_records(repo, deadline, *args):
+    """The NUL-ended records of a Git command, byte for byte as names on disk are, which git() does not keep."""
+    result = run(["git", *args], repo, deadline, text=False)
+    if result.returncode != 0:
+        raise ValueError(f"git {args[0]} failed: {result.stderr.decode(errors='replace').strip()}")
+    return [os.fsdecode(record) for record in result.stdout.split(b"\0") if record]
+
+
 def test_files(repo, deadline):
     """Every Python test file in the working tree. It is walked, not asked of Git, which can leave files out."""
     def listed(*args):
-        return [name for name in git(repo, deadline, "ls-files", "-z", *args).split("\0") if name]
+        return exact_records(repo, deadline, "ls-files", "-z", *args)
 
-    # Whatever is missing from these two lists is checked anyway.
-    ignored = {name.rstrip("/") for name in listed("--others", "--ignored", "--exclude-standard", "--directory")}
-    tracked = {parent.as_posix() for name in listed() for parent in Path(name).parents}
+    # What is not to be entered. Whatever is missing from these lists is checked anyway.
+    skipped = {name.rstrip("/") for name in listed("--others", "--ignored", "--exclude-standard", "--directory")}
+    # Another repository: one that Git lists as a directory, or a submodule.
+    skipped |= {name.rstrip("/") for name in listed("--others", "--exclude-standard") if name.endswith("/")}
+    skipped |= {record.split("\t", 1)[1] for record in listed("--stage") if record.startswith("160000 ")}
     tests, directories = [], [""]
     while directories:
         deadline.check("ruff")
@@ -514,13 +524,12 @@ def test_files(repo, deadline):
             with os.scandir(repo / directory) as entries:
                 for entry in entries:
                     name = f"{directory}/{entry.name}" if directory else entry.name
-                    if entry.name == ".git" or name in ignored:
+                    if entry.name == ".git" or name in skipped:
                         continue
                     if not entry.is_dir(follow_symlinks=False):
                         if name.endswith(".py") and is_python_test(name):
                             tests.append(name)
-                    # Not another repository, such as a submodule, unless this one tracks files in it.
-                    elif name in tracked or not os.path.lexists(repo / name / ".git"):
+                    else:
                         directories.append(name)
         except OSError as error:
             raise CheckFailed("ruff", f"ruff cannot check {printable(directory) or '.'}: {error.strerror}")
@@ -530,17 +539,17 @@ def test_files(repo, deadline):
 def differing(repo, base, names, deadline):
     """The names whose file is not shown to be the same as in base."""
     committed = {}
-    for record in git(repo, deadline, "ls-tree", "-r", "-z", "--full-tree", base).split("\0"):
-        if record:
-            meta, name = record.split("\t", 1)
-            committed[name] = meta.split()[0::2]
+    for record in exact_records(repo, deadline, "ls-tree", "-r", "-z", "--full-tree", base):
+        meta, name = record.split("\t", 1)
+        committed[name] = meta.split()[0::2]
     changed, readable = [], []
     for name in names:
         mode, blob = committed.get(name, (None, None))
         path = repo / name
         try:
             if mode == "120000" and path.is_symlink():
-                if os.readlink(path) != git(repo, deadline, "cat-file", "blob", blob):
+                target = run(["git", "cat-file", "blob", blob], repo, deadline, text=False).stdout
+                if os.fsencode(os.readlink(path)) != target:
                     changed.append(name)
             elif mode in ("100644", "100755") and not path.is_symlink():
                 # A file that cannot be read is not shown to be the same, so the lint gets it and says so.
@@ -552,9 +561,11 @@ def differing(repo, base, names, deadline):
             changed.append(name)
     for start in range(0, len(readable), 500):
         batch = readable[start:start + 500]
-        # hash-object converts line endings as a commit would.
-        hashes = git(repo, deadline, "hash-object", "--", *(name for name, _ in batch)).split()
-        changed += [name for (name, blob), found in zip(batch, hashes) if blob != found]
+        paths = [name for name, _ in batch]
+        # As on disk, and as a commit would convert it: a file committed with CRLF is the same only as on disk.
+        as_is = git(repo, deadline, "hash-object", "--no-filters", "--", *paths).split()
+        converted = git(repo, deadline, "hash-object", "--", *paths).split()
+        changed += [name for (name, blob), *found in zip(batch, as_is, converted) if blob not in found]
     return sorted(changed)
 
 
