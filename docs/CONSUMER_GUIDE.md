@@ -1,10 +1,10 @@
-# Consumer guide — calling `stbulmer/platform-pipeline`
+# Consumer guide — calling `Sandtrapio/platform-pipeline`
 
 Application repositories (for example `infrabuilder`) should keep **thin workflow callers** that remotely invoke the reusable workflows in this repository.
 
 ## Prerequisites
 
-1. Read access from the consumer repo to `stbulmer/platform-pipeline` (private Actions access).
+1. Read access from the consumer repo to `Sandtrapio/platform-pipeline` (private Actions access).
 2. GitHub Actions enabled on the consumer repo.
 3. No GitHub Advanced Security is required. Scanner findings appear in the job log; nothing is uploaded to code scanning.
 4. Pin a version (`@v1` recommended to start). See [VERSIONING.md](VERSIONING.md).
@@ -42,6 +42,7 @@ name: pipeline
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main]
 
@@ -49,7 +50,7 @@ permissions: {}
 
 jobs:
   ci:
-    uses: stbulmer/platform-pipeline/.github/workflows/ci.yml@v1
+    uses: Sandtrapio/platform-pipeline/.github/workflows/ci.yml@v1
     permissions:
       contents: read
     with:
@@ -57,7 +58,7 @@ jobs:
       go-version: "1.27.x"
 
   security:
-    uses: stbulmer/platform-pipeline/.github/workflows/security.yml@v1
+    uses: Sandtrapio/platform-pipeline/.github/workflows/security.yml@v1
     permissions:
       contents: read
     with:
@@ -75,6 +76,84 @@ Resulting checks suitable for rulesets:
 - `security / dependencies` (only when `enable-dependencies: true`)
 - `security / iac`
 
+## Draft pull requests
+
+The `ci`, `security` and `build-image` jobs skip while a pull request is a draft, at any revision that declares the `run-on-draft` input. See [CHANGELOG.md](../CHANGELOG.md) for whether your pin includes it.
+
+The caller's `pull_request` trigger must list `ready_for_review`, as in the examples here. It is not one of GitHub's default activity types. Without it, marking a pull request ready starts nothing and the checks stay skipped until the next push. Keep the filters and other types your trigger already has.
+
+### Check that the jobs ran
+
+A skipped job [reports success](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-jobs-with-conditions), including as a required status check. Green checks do not show that anything ran. GitHub does not merge a draft, but the draft run's skipped checks are still on the head commit when you mark it ready. Before merging, confirm that a new run started for that commit and that each job you rely on ran.
+
+- A workflow that marks a pull request ready with its own `GITHUB_TOKEN` [starts no run](https://docs.github.com/en/actions/concepts/security/github_token) for that event. Mark it ready as a user, or with a GitHub App or personal access token.
+- A caller decides which events reach a job. The full example below runs `build-image` only on pushes, so it builds no image for any pull request.
+
+### Run on drafts
+
+Pass `run-on-draft: true` to each shared workflow that should run on drafts. It takes effect only when both are true:
+
+- The pinned revision declares the input. An older revision, including `v1`, rejects the workflow because the input is unknown. Add the event types first, and pass the input once your pin supports it.
+- The caller invokes the job on drafts. A condition such as `if: github.event.pull_request.draft != true` on the calling job skips it whatever `run-on-draft` says.
+
+## Documentation-only changes
+
+`ci.yml` can skip `lint`, `build` and `unit-test` when every changed file is documentation. It is off by default, and is a `v2` input: `v1` rejects it, as it does `run-on-draft`. Turn it on in the caller:
+
+```yaml
+jobs:
+  ci:
+    uses: Sandtrapio/platform-pipeline/.github/workflows/ci.yml@v2
+    permissions:
+      contents: read
+    with:
+      language: go
+      skip-docs-only: true           # pull requests
+      # skip-docs-only-on-push: true # default-branch pushes too; see below
+      # docs-patterns: |
+      #   *.md
+      #   docs/**/*.md
+```
+
+The pinned revision must declare the input. An older one rejects the workflow because the input is unknown. See [CHANGELOG.md](../CHANGELOG.md) for whether your pin includes it. No new permission is needed. Do not add `paths-ignore` to the caller: a workflow that does not start leaves required checks pending.
+
+With the input on, a `ci / changes` job reads the change and the three jobs keep their names. A skipped job [reports success](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-jobs-with-conditions), including as a required status check.
+
+### What counts as documentation
+
+`docs-patterns` holds one glob per line, matched against the whole path from the repository root, whatever `working-directory` says. The default is `**/*.md`: every Markdown file, root files included. Files under `docs/` are not documentation just for being there.
+
+| Syntax | Matches |
+|--------|---------|
+| `*` | any characters within one path segment |
+| `?` | one character within a segment |
+| `**/` | zero or more directories |
+| `**` | anything, `/` included |
+
+Everything else is literal and case-sensitive. Negation (`!`) is not supported: it fails the `changes` job, and CI runs. Setting `docs-patterns` replaces the default.
+
+A path with a `.github` directory in it is never documentation, `.github/*.md` included.
+
+If the build or tests read Markdown (a static site, embedded help, documentation tests), either list only the patterns that the application does not read, or leave `skip-docs-only` off.
+
+### What is compared
+
+| Event | Compared |
+|-------|----------|
+| `pull_request` | GitHub's merge commit against the current base, so every commit of the pull request counts |
+| `push` to the default branch, with `skip-docs-only-on-push` | the previous tip against the pushed tip |
+| anything else, including tags, other branches and other pushes | nothing: CI runs |
+
+Additions, deletions and both paths of a rename count. CI also runs when the change is empty, on a new, deleted or force-pushed ref, when the previous tip cannot be read, and when the `changes` job fails for any reason.
+
+### Documentation-only pushes
+
+`skip-docs-only-on-push` is separate and off by default, because a push is compared only with the previous tip, not with the last tip that passed. If the CI of a code push failed or was cancelled (for example by `concurrency` with `cancel-in-progress`), a later documentation push skips CI and reports success. A caller job with `needs: ci` then builds or deploys code that never passed. Turn it on only if nothing is built or deployed on the strength of that run, or if something else stops an untested tip.
+
+### What still runs
+
+`security.yml` is unaffected, so the secret scan runs on documentation changes. `build-image.yml`, `release.yml`, `deploy.yml` and the conditions of your caller jobs are unchanged: a documentation push that builds or deploys today still does, and by default it runs CI first. The `changes` job runs on `ubuntu-latest` and does not use the `runner` input. On a draft it skips like the other jobs.
+
 ## Full example with image build, release, and deploy
 
 ```yaml
@@ -82,6 +161,7 @@ name: pipeline
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main]
     tags: ["v*"]
@@ -90,14 +170,14 @@ permissions: {}
 
 jobs:
   ci:
-    uses: stbulmer/platform-pipeline/.github/workflows/ci.yml@v1
+    uses: Sandtrapio/platform-pipeline/.github/workflows/ci.yml@v1
     permissions:
       contents: read
     with:
       language: go
 
   security:
-    uses: stbulmer/platform-pipeline/.github/workflows/security.yml@v1
+    uses: Sandtrapio/platform-pipeline/.github/workflows/security.yml@v1
     permissions:
       contents: read
     with:
@@ -106,9 +186,9 @@ jobs:
   build-image:
     needs: [ci, security]
     if: github.event_name == 'push'
-    uses: stbulmer/platform-pipeline/.github/workflows/build-image.yml@v1
+    uses: Sandtrapio/platform-pipeline/.github/workflows/build-image.yml@v1
     with:
-      image-name: ghcr.io/stbulmer/infrabuilder
+      image-name: ghcr.io/sandtrapio/infrabuilder
       push: true
     secrets: inherit
     permissions:
@@ -120,7 +200,7 @@ jobs:
   release:
     needs: [ci, security]
     if: startsWith(github.ref, 'refs/tags/')
-    uses: stbulmer/platform-pipeline/.github/workflows/release.yml@v1
+    uses: Sandtrapio/platform-pipeline/.github/workflows/release.yml@v1
     with:
       language: go
       create-github-release: true
@@ -130,25 +210,31 @@ jobs:
 
   deploy-staging:
     needs: [build-image]
-    if: github.ref == 'refs/heads/main'
-    uses: stbulmer/platform-pipeline/.github/workflows/deploy.yml@v1
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')
+    uses: Sandtrapio/platform-pipeline/.github/workflows/deploy.yml@v1
     with:
       environment: staging
-      image-name: ghcr.io/stbulmer/infrabuilder
+      image-name: ghcr.io/sandtrapio/infrabuilder
       image-digest: ${{ needs.build-image.outputs.image-digest }}
       deploy-command: ./scripts/deploy.sh staging
     secrets: inherit
+    permissions:
+      contents: read
+      packages: read
 
   deploy-production:
     needs: [build-image, deploy-staging]
     if: startsWith(github.ref, 'refs/tags/')
-    uses: stbulmer/platform-pipeline/.github/workflows/deploy.yml@v1
+    uses: Sandtrapio/platform-pipeline/.github/workflows/deploy.yml@v1
     with:
       environment: production
-      image-name: ghcr.io/stbulmer/infrabuilder
+      image-name: ghcr.io/sandtrapio/infrabuilder
       image-digest: ${{ needs.build-image.outputs.image-digest }}
       deploy-command: ./scripts/deploy.sh production
     secrets: inherit
+    permissions:
+      contents: read
+      packages: read
 ```
 
 > Note: a called workflow can never get more `GITHUB_TOKEN` permission than the **caller job** grants. With top-level `permissions: {}`, every caller job must grant what the called workflow requests, even plain `contents: read` for `ci` and `security`. Otherwise GitHub rejects the run at startup with "The nested job '…' is requesting 'contents: read', but is only allowed 'none'". Grant permissions only on the jobs that need them.
@@ -165,6 +251,10 @@ jobs:
 | `package-manager` | no | `npm` | `npm` \| `pnpm` \| `yarn` |
 | `enable-lint` / `enable-build` / `enable-unit-test` | no | `true` | Toggle jobs |
 | `lint-command` / `build-command` / `test-command` | no | `""` | Overrides; required for `generic` |
+| `run-on-draft` | no | `false` | Run on draft pull requests; see [Draft pull requests](#draft-pull-requests) |
+| `skip-docs-only` | no | `false` | Skip the three jobs on documentation-only changes; see [Documentation-only changes](#documentation-only-changes) |
+| `skip-docs-only-on-push` | no | `false` | Also skip on default-branch pushes; see [Documentation-only pushes](#documentation-only-pushes) |
+| `docs-patterns` | no | `**/*.md` | Documentation globs, one per line |
 
 Secrets: none.
 
@@ -179,6 +269,7 @@ Secrets: none.
 | `iac-directory` | no | `.` | Path for Checkov |
 | `trivy-severity` | no | `CRITICAL,HIGH` | Severity filter |
 | `fail-on-findings` | no | `true` | Soft-fail when false |
+| `run-on-draft` | no | `false` | Run on draft pull requests; see [Draft pull requests](#draft-pull-requests) |
 
 Secrets: none required. Jobs need only `contents: read`.
 
@@ -186,10 +277,11 @@ Secrets: none required. Jobs need only `contents: read`.
 
 | Input / secret / output | Notes |
 |-------------------------|-------|
-| `image-name` (required) | e.g. `ghcr.io/stbulmer/infrabuilder` |
+| `image-name` (required) | e.g. `ghcr.io/sandtrapio/infrabuilder` |
 | `push` | default `true` |
 | `registry` | default `ghcr.io` |
 | secrets `REGISTRY_USERNAME` / `REGISTRY_PASSWORD` | optional; GHCR falls back to `github.actor` / `github.token` |
+| `run-on-draft` | default `false`; see [Draft pull requests](#draft-pull-requests) |
 | output `image-digest` | promote this across environments |
 | output `image-tags` | applied tags |
 

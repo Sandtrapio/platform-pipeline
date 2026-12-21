@@ -14,7 +14,7 @@ Use this after merging the Layer-2 workflows. Items are **not** automatically tr
 
 ## Each application repository (e.g. infrabuilder)
 
-- [ ] Add thin callers under `.github/workflows/` using `uses: stbulmer/platform-pipeline/...@v1`
+- [ ] Add thin callers under `.github/workflows/` using `uses: Sandtrapio/platform-pipeline/...@v1`
 - [ ] Use stable caller job ids: `ci`, `security`, `release` (and optionally `build-image`, deploy jobs)
 - [ ] Add `CODEOWNERS`
 - [ ] Add Dependabot or Renovate
@@ -37,6 +37,7 @@ Use this after merging the Layer-2 workflows. Items are **not** automatically tr
 
 - [ ] Open a PR in a consumer repo that calls `@v1`
 - [ ] Confirm checks appear with expected names
+- [ ] Open it as a draft, mark it ready, and confirm a new run starts and each required job runs instead of skipping
 - [ ] Merge path blocked until required checks + reviews complete
 - [ ] Push to `main` builds an image digest once; staging deploy uses that digest
 - [ ] Tag release creates `release / artifact` (and GitHub Release if enabled)

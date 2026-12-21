@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### Added
+
+- `scripts/quality`: an advisory local check for Go test quality (Gremlins mutation testing and the `usetesting` lint rule), run by hand or by an agent. No workflow, check name or caller changes. See [docs/QUALITY.md](docs/QUALITY.md).
+- `ci.yml`: new `skip-docs-only` input (default `false`) skips `lint`, `build` and `unit-test` when every changed file is documentation, and `docs-patterns` (default `**/*.md`) says what documentation is. Paths under `.github/` never count. It covers pull requests; `skip-docs-only-on-push` (default `false`) adds default-branch pushes, which can hide an earlier failed push. A new `ci / changes` job does the detection; it shows as skipped for callers that do not opt in. See [Documentation-only changes](docs/CONSUMER_GUIDE.md#documentation-only-changes).
+  - Existing callers need no change. Opt in only after your pin declares the input.
+  - Like the draft skip below, it is in `v2` and not in `v1`.
+
+### Changed (defaults)
+
+- **Needs a caller change:** `ci.yml`, `security.yml` and `build-image.yml` skip their jobs on draft pull requests. The new `run-on-draft` input (default `false`) restores the old behaviour. Callers must add `types: [opened, synchronize, reopened, ready_for_review]` to their `pull_request` trigger before taking this change; without it, marking a pull request ready starts no run. The scaffold and the example callers now include it.
+  - A skipped job satisfies a required status check, so confirm that the jobs ran before merging. See [Draft pull requests](docs/CONSUMER_GUIDE.md#draft-pull-requests).
+  - **Released as `v2`; `v1` stays at `bfa08a4`.** Before a pull request caller moves to `@v2`, it must list `ready_for_review` in its `pull_request` trigger, keeping its existing filters and types. Check open draft pull requests too, and update any branch that still carries the old caller. See [VERSIONING.md](docs/VERSIONING.md).
+  - Callers to check: `sbade`, `paper-trail`, `sandtrap`, `infrabuilder`, `mockl-infra`, `hydro-image-analyzer` and `agent-framework`. Search again before releasing in case there are others.
+
 ### Removed
 
 - `security.yml`: CodeQL `sast` job and both `github/codeql-action/upload-sarif` steps. All of them need GitHub Advanced Security on private repos, so they failed for private consumers. Trivy and Checkov now print findings to the job log, and the jobs drop `security-events: write`. The `security / sast` check no longer exists; remove it from any ruleset that requires it.

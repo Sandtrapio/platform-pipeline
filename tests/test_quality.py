@@ -1,0 +1,748 @@
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+
+QUALITY = Path(__file__).resolve().parents[1] / "scripts/quality"
+
+# A fake external tool. It answers --version, records how it was called, writes its
+# report where the real tool would, and then behaves as the test asked.
+FAKE_TOOL = """#!{python}
+import json, os, sys, time
+from pathlib import Path
+
+plan = json.loads(Path(__file__ + ".plan").read_text())
+args = sys.argv[1:]
+if "--version" in args:
+    print(plan["version"])
+    sys.exit(0)
+with open(__file__ + ".calls", "a") as calls:
+    calls.write(json.dumps({{"args": args, "cwd": os.getcwd()}}) + "\\n")
+print(plan.get("output", ""), flush=True)
+if plan.get("child"):
+    import subprocess
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    Path(__file__ + ".child").write_text(str(child.pid))
+time.sleep(plan.get("sleep", 0))
+if plan.get("report") is not None:
+    if "-o" in args:
+        Path(args[args.index("-o") + 1]).write_text(json.dumps(plan["report"]))
+    else:
+        print(json.dumps(plan["report"]))
+sys.exit(plan.get("exit", 0))
+"""
+
+# `go list` names the files the build ignores; each is given with the tags that would include it.
+FAKE_GO = """#!{python}
+import json, sys
+from pathlib import Path
+
+plan = json.loads(Path(__file__ + ".plan").read_text())
+args = sys.argv[1:]
+if args[0] == "env":
+    print(plan["gobin"])
+    print("/nowhere")
+else:
+    tags = args[args.index("-tags") + 1].split(",") if "-tags" in args else []
+    for name, needed in plan["ignored"].items():
+        if needed not in tags:
+            print(Path.cwd() / name)
+"""
+
+SOURCE = "package fixture\n\nfunc Big(n int) bool {\n\treturn n > 10\n}\n"
+
+
+def mutant(status, line=4, kind="CONDITIONALS_BOUNDARY", **extra):
+    return {"type": kind, "status": status, "line": line, "column": 11, **extra}
+
+
+def gremlins_report(*mutants, file="big.go"):
+    return {"files": [{"file_name": file, "mutations": list(mutants)}] if mutants else []}
+
+
+def lint_issue(file, line):
+    return {"FromLinter": "usetesting", "Text": "use t.TempDir()",
+            "Pos": {"Filename": file, "Line": line, "Column": 1}}
+
+
+class QualityTests(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.scratch = Path(scratch.name)
+        self.repo = self.scratch / "consumer"
+        self.repo.mkdir()
+        self.tools = self.scratch / "tools"
+        self.tools.mkdir()
+        # Only git and the fakes are on PATH, so a real tool can never stand in.
+        os.symlink(subprocess.check_output(["which", "git"], text=True).strip(), self.tools / "git")
+        self.fake("gremlins", version="gremlins version 0.9.0 linux/amd64", report=gremlins_report(mutant("KILLED")))
+        self.fake("golangci-lint", version="golangci-lint has version 2.15.0", report={"Issues": []})
+        self.fake_go()
+        self.git("init", "--quiet", "--initial-branch=main")
+        self.write("go.mod", "module example.com/fixture\n\ngo 1.27.0\n")
+        self.commit()
+        self.git("switch", "--quiet", "-c", "work")
+
+    def git(self, *args):
+        subprocess.run(
+            ["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@example.com", *args],
+            check=True, capture_output=True,
+        )
+
+    def commit(self):
+        self.git("add", "-A")
+        self.git("commit", "--quiet", "-m", "change")
+
+    def write(self, name, content):
+        path = self.repo / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
+
+    def fake(self, name, **plan):
+        path = self.tools / name
+        path.write_text(FAKE_TOOL.format(python=sys.executable))
+        path.chmod(0o755)
+        (self.tools / f"{name}.plan").write_text(json.dumps(plan))
+
+    def fake_go(self, gobin="", ignored=None):
+        path = self.tools / "go"
+        path.write_text(FAKE_GO.format(python=sys.executable))
+        path.chmod(0o755)
+        (self.tools / "go.plan").write_text(json.dumps({"gobin": str(gobin), "ignored": ignored or {}}))
+
+    def calls(self, name):
+        log = self.tools / f"{name}.calls"
+        return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+    def quality(self, *args, status=0, cwd=None, command=(), **options):
+        report = self.scratch / "report.json"
+        result = subprocess.run(
+            [sys.executable, *command, str(QUALITY), "--json", str(report), *args],
+            cwd=cwd or self.repo, env={**os.environ, "PATH": str(self.tools)},
+            capture_output=True, text=True, timeout=60, **options,
+        )
+        self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+        result.report = json.loads(report.read_text()) if report.exists() else None
+        return result
+
+    def test_surviving_mutant_is_reported_with_file_line_and_change(self):
+        self.write("big.go", SOURCE)
+        self.fake("gremlins", version="gremlins version 0.9.0 linux/amd64", report=gremlins_report(
+            mutant("LIVED", original="\treturn n > 10", mutated="\treturn n >= 10"),
+            mutant("KILLED", kind="CONDITIONALS_NEGATION"),
+        ))
+
+        result = self.quality()
+
+        self.assertIn(
+            "big.go:4:11 LIVED CONDITIONALS_BOUNDARY: `return n > 10` -> `return n >= 10`", result.stdout
+        )
+        self.assertEqual(
+            result.stdout.splitlines()[-1],
+            "quality (changed since main): 1 survived, 1 killed, 0 not covered; usetesting: 0 findings",
+        )
+        mutation = result.report["checks"]["go"]["mutation"]
+        self.assertEqual((mutation["survived"], mutation["killed"], mutation["not_covered"]), (1, 1, 0))
+        self.assertEqual(
+            [(m["file"], m["line"], m["status"]) for m in mutation["mutants"]], [("big.go", 4, "LIVED")]
+        )
+
+    def test_no_go_changes_says_so_without_needing_the_tools(self):
+        self.write("notes.md", "words\n")
+        (self.tools / "gremlins").unlink()
+        (self.tools / "golangci-lint").unlink()
+
+        result = self.quality()
+
+        self.assertEqual(result.stdout, "quality (changed since main): no Go files changed\n")
+        self.assertEqual(result.report["status"], "ok")
+
+    def test_missing_tool_is_named_and_is_not_a_clean_result(self):
+        self.write("big.go", SOURCE)
+        (self.tools / "gremlins").unlink()
+
+        result = self.quality(status=1)
+
+        self.assertIn("gremlins is not installed", result.stdout)
+        self.assertIn("go install github.com/go-gremlins/gremlins/cmd/gremlins@v0.9.0", result.stdout)
+        self.assertEqual(
+            result.stdout.splitlines()[-1],
+            "quality (changed since main): INCOMPLETE; mutation: not available (gremlins); "
+            "usetesting: 0 findings",
+        )
+        self.assertEqual(result.report["status"], "failed")
+        mutation = result.report["checks"]["go"]["mutation"]
+        self.assertEqual(mutation["status"], "failed")
+        self.assertIsNone(mutation["survived"])
+
+    def test_tool_at_another_version_is_refused(self):
+        self.write("big.go", SOURCE)
+        self.fake("golangci-lint", version="golangci-lint has version 2.1.0", report={"Issues": []})
+
+        result = self.quality(status=1)
+
+        self.assertIn("golangci-lint 2.1.0 is installed; this check needs 2.15.0", result.stdout)
+        self.assertIn("usetesting: not available (golangci-lint)", result.stdout)
+        self.assertEqual(self.calls("golangci-lint"), [])
+
+    def assert_failed(self, check, tool, *args):
+        result = self.quality(*args, status=1)
+        self.assertIn("INCOMPLETE", result.stdout.splitlines()[-1])
+        self.assertIn(f"not available ({tool})", result.stdout.splitlines()[-1])
+        self.assertEqual(result.report["checks"]["go"][check]["status"], "failed")
+        return result
+
+    def test_crashing_mutation_tool_is_named_with_its_output(self):
+        self.write("big.go", SOURCE)
+        self.fake("gremlins", version="gremlins version 0.9.0", output="ERROR: coverage failed", exit=1)
+
+        result = self.assert_failed("mutation", "gremlins")
+
+        self.assertIn("gremlins exited 1", result.stdout)
+        self.assertIn("ERROR: coverage failed", result.stdout)
+        self.assertIsNone(result.report["checks"]["go"]["mutation"]["survived"])
+
+    def test_mutation_tool_that_succeeds_without_a_report_failed(self):
+        self.write("big.go", SOURCE)
+        self.fake("gremlins", version="gremlins version 0.9.0")
+
+        self.assert_failed("mutation", "gremlins")
+
+    def test_errored_mutants_are_not_a_clean_result(self):
+        self.write("big.go", SOURCE)
+        self.fake("gremlins", version="gremlins version 0.9.0", report=gremlins_report(mutant("ERRORED")))
+
+        self.assert_failed("mutation", "gremlins")
+
+    def test_crashing_linter_is_named(self):
+        self.write("big.go", SOURCE)
+        self.fake("golangci-lint", version="golangci-lint has version 2.15.0", output="panic: boom", exit=3)
+
+        result = self.assert_failed("usetesting", "golangci-lint")
+
+        self.assertIn("panic: boom", result.stdout)
+
+    def test_code_the_linter_cannot_compile_is_not_a_finding(self):
+        self.write("big.go", SOURCE)
+        self.fake("golangci-lint", version="golangci-lint has version 2.15.0", report={"Issues": [
+            {"FromLinter": "typecheck", "Text": "undefined: x", "Pos": {"Filename": "big.go", "Line": 4, "Column": 2}},
+        ]})
+
+        result = self.assert_failed("usetesting", "golangci-lint")
+
+        self.assertIn("undefined: x", result.stdout)
+
+    def test_lint_findings_are_listed_and_exit_zero(self):
+        self.write("big_test.go", "package fixture\n" * 9)
+        self.fake("golangci-lint", version="golangci-lint has version 2.15.0", report={"Issues": [
+            {"FromLinter": "usetesting", "Text": "use t.TempDir()",
+             "Pos": {"Filename": "big_test.go", "Line": 9, "Column": 10}},
+        ]})
+
+        result = self.quality()
+
+        self.assertIn("big_test.go:9:10 usetesting: use t.TempDir()", result.stdout)
+        self.assertIn("usetesting: 1 finding", result.stdout.splitlines()[-1])
+
+    def test_lint_findings_are_limited_to_changed_lines_whatever_the_file_name(self):
+        names = ["café_test.go", "two words_test.go"]
+        for name in [*names, "old_test.go"]:
+            self.write(name, "package fixture\n\n// old\n\n")
+        self.commit()
+        self.git("switch", "--quiet", "-C", "main")
+        for name in names:
+            self.write(name, "package fixture\n\n// old\n// new\n")
+        self.git("add", names[0])
+        self.fake("golangci-lint", version="golangci-lint has version 2.15.0", report={"Issues": [
+            lint_issue(name, line) for name in [*names, "old_test.go"] for line in (3, 4)
+        ]})
+
+        findings = self.quality().report["checks"]["go"]["usetesting"]["findings"]
+
+        self.assertEqual([(f["file"], f["line"]) for f in findings], [(names[0], 4), (names[1], 4)])
+
+    def test_run_over_the_time_limit_names_the_tool_and_kills_its_processes(self):
+        self.write("big.go", SOURCE)
+        self.fake("gremlins", version="gremlins version 0.9.0", child=True, sleep=30)
+
+        started = time.monotonic()
+        result = self.assert_failed("mutation", "gremlins", "--timeout", "2")
+
+        self.assertLess(time.monotonic() - started, 15)
+        self.assertIn("gremlins ran out of time (limit 2 seconds)", result.stdout)
+        # The fast check finished before the limit, so its result is kept.
+        self.assertIn("usetesting: 0 findings", result.stdout.splitlines()[-1])
+        child = int((self.tools / "gremlins.child").read_text())
+        with self.assertRaises(ProcessLookupError):
+            for _ in range(50):
+                os.kill(child, 0)
+                time.sleep(0.1)
+
+    def diff_base(self):
+        args = self.calls("gremlins")[-1]["args"]
+        return args[args.index("--diff") + 1]
+
+    def head(self, ref="HEAD"):
+        return subprocess.check_output(["git", "-C", str(self.repo), "rev-parse", ref], text=True).strip()
+
+    def test_committed_changes_are_compared_with_the_remote_default_branch(self):
+        self.git("update-ref", "refs/remotes/origin/trunk", "main")
+        self.git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/trunk")
+        self.write("big.go", SOURCE)
+        self.commit()
+
+        result = self.quality()
+
+        self.assertIn("changed since origin/trunk", result.stdout)
+        self.assertEqual(self.diff_base(), self.head("main"))
+
+    def test_full_checks_unchanged_code_without_a_diff(self):
+        self.write("big.go", SOURCE)
+        self.commit()
+        self.git("switch", "--quiet", "main")
+        self.git("merge", "--quiet", "work")
+
+        result = self.quality("--full")
+
+        self.assertIn("quality (whole repository)", result.stdout)
+        self.assertNotIn("--diff", self.calls("gremlins")[0]["args"])
+        self.assertNotIn("--new-from-merge-base", self.calls("golangci-lint")[0]["args"])
+
+    def test_only_test_files_changed_reports_mutation_as_not_run(self):
+        self.write("big_test.go", "package fixture\n")
+
+        result = self.quality()
+
+        self.assertEqual(self.calls("gremlins"), [])
+        self.assertIn("mutation: not run (only test files changed; use --full)", result.stdout)
+        self.assertIsNone(result.report["checks"]["go"]["mutation"]["survived"])
+
+    def test_each_changed_module_is_checked_and_paths_are_from_the_repository_root(self):
+        self.write("svc/go.mod", "module example.com/svc\n")
+        self.write("svc/big.go", SOURCE)
+        self.write("big.go", SOURCE)
+        self.fake("gremlins", version="gremlins version 0.9.0", report=gremlins_report(mutant("LIVED")))
+
+        result = self.quality(cwd=self.repo / "svc")
+
+        self.assertEqual(
+            [Path(call["cwd"]) for call in self.calls("gremlins")], [self.repo, self.repo / "svc"]
+        )
+        self.assertIn("\nsvc/big.go:4:11 LIVED", result.stdout)
+        self.assertIn("2 survived", result.stdout)
+
+    def test_go_file_outside_any_module_is_not_a_clean_result(self):
+        (self.repo / "go.mod").unlink()
+        self.write("big.go", SOURCE)
+
+        result = self.assert_failed("mutation", "gremlins")
+
+        self.assertIn("no go.mod above big.go", result.stdout)
+
+    def test_changed_files_that_gremlins_never_walked_are_not_a_clean_result(self):
+        self.write("big.go", SOURCE)
+        self.fake("gremlins", version="gremlins version 0.9.0", exit=20, report=gremlins_report())
+
+        result = self.assert_failed("mutation", "gremlins")
+
+        self.assertIn("none of the changed files", result.stdout)
+
+    def test_report_from_an_earlier_run_does_not_survive_a_crash(self):
+        (self.scratch / "report.json").write_text('{"status": "ok"}')
+        (self.repo / "plain").mkdir()
+        outside = self.scratch / "plain"
+        outside.mkdir()
+
+        result = self.quality(status=1, cwd=outside)
+
+        self.assertIsNone(result.report)
+        self.assertIn("quality: git rev-parse failed", result.stderr)
+        self.assertIn("not a git repository", result.stderr)
+
+    def test_test_file_the_build_ignores_is_called_out_until_the_right_tag_is_given(self):
+        self.write("e2e_test.go", "package fixture\n")
+        self.fake_go(ignored={"e2e_test.go": "integration"})
+
+        untagged = self.quality()
+        wrong = self.quality("--lint-tags", "smoke")
+        tagged = self.quality("--lint-tags", "integration")
+
+        warning = "e2e_test.go is left out by build constraints, so it was not linted; see --lint-tags"
+        for result in (untagged, wrong):
+            self.assertIn(warning, result.stdout)
+            self.assertIn("1 gap in what was checked", result.stdout.splitlines()[-1])
+            self.assertEqual(result.report["notes"], [warning])
+        self.assertEqual(tagged.report["notes"], [])
+        args = self.calls("golangci-lint")[-1]["args"]
+        self.assertEqual(args[args.index("--build-tags") + 1], "integration")
+
+    def test_source_file_the_build_ignores_was_not_mutated(self):
+        self.write("big.go", SOURCE)
+        self.fake_go(ignored={"big.go": "extra"})
+
+        result = self.quality("--lint-tags", "extra")
+
+        self.assertEqual(result.report["notes"], ["big.go is left out by build constraints, so it was not mutated"])
+        self.assertNotIn("--tags", self.calls("gremlins")[0]["args"])
+
+    def test_files_excluded_by_the_repository_config_are_called_out(self):
+        self.write("big.go", SOURCE)
+        report = gremlins_report(mutant("KILLED"))
+        report["config"] = {"unleash.exclude-files": ["gen.*"]}
+        self.fake("gremlins", version="gremlins version 0.9.0", report=report)
+
+        result = self.quality()
+
+        self.assertIn(".gremlins.yaml excludes files from mutation: gen.*", result.stdout)
+
+    def test_mutants_that_were_never_run_are_not_a_clean_result(self):
+        self.write("big.go", SOURCE)
+        self.fake("gremlins", version="gremlins version 0.9.0", report=gremlins_report(mutant("RUNNABLE")))
+
+        result = self.assert_failed("mutation", "gremlins")
+
+        self.assertIn("did not run 1 mutant", result.stdout)
+
+    def test_deleting_a_test_is_a_go_change(self):
+        self.write("big_test.go", "package fixture\n")
+        self.commit()
+        self.git("switch", "--quiet", "-C", "main")
+        (self.repo / "big_test.go").unlink()
+
+        result = self.quality()
+
+        self.assertIn("mutation: not run (only test files changed; use --full)", result.stdout)
+
+    def test_covered_change_has_no_survivors(self):
+        self.write("big.go", SOURCE)
+
+        result = self.quality()
+
+        self.assertIn("0 survived, 1 killed, 0 not covered", result.stdout)
+        self.assertEqual(result.report["checks"]["go"]["mutation"]["mutants"], [])
+
+    def test_no_mutant_on_the_changed_lines_is_not_reported_as_zero_survivors(self):
+        self.write("big.go", SOURCE)
+        self.fake("gremlins", version="gremlins version 0.9.0", report=gremlins_report(mutant("SKIPPED")))
+
+        result = self.quality()
+
+        self.assertIn("mutation: not run (no mutants on the changed lines)", result.stdout)
+        self.assertNotIn("survived", result.stdout)
+        self.assertIsNone(result.report["checks"]["go"]["mutation"]["survived"])
+
+    def test_timed_out_mutant_is_listed_and_counted(self):
+        self.write("big.go", SOURCE)
+        self.fake("gremlins", version="gremlins version 0.9.0", report=gremlins_report(
+            mutant("TIMED OUT"), mutant("KILLED"),
+        ))
+
+        result = self.quality()
+
+        self.assertIn("big.go:4:11 TIMED OUT CONDITIONALS_BOUNDARY", result.stdout)
+        self.assertIn("1 killed, 0 not covered, 1 without a verdict", result.stdout)
+        self.assertEqual(result.report["checks"]["go"]["mutation"]["no_verdict"], 1)
+
+    def test_tool_in_the_go_bin_directory_is_found_without_being_on_path(self):
+        self.write("big.go", SOURCE)
+        gobin = self.scratch / "gobin"
+        gobin.mkdir()
+        for name in ("gremlins", "gremlins.plan"):
+            (self.tools / name).rename(gobin / name)
+        self.fake_go(gobin=gobin)
+
+        result = self.quality()
+
+        self.assertIn("1 killed", result.stdout)
+
+    def test_report_that_cannot_be_read_as_results_is_not_a_clean_result(self):
+        self.write("big.go", SOURCE)
+        entry = {"file_name": "big.go", "mutations": [mutant("UNKNOWN")]}
+        for report in (
+            {}, [], {"files": None}, {"files": [{}]}, {"files": [entry]},
+            {"files": [{"file_name": "big.go", "mutations": [{"status": "LIVED"}]}]},
+            {"files": [], "config": []},
+        ):
+            with self.subTest(report=report):
+                self.fake("gremlins", version="gremlins version 0.9.0", report=report)
+                result = self.assert_failed("mutation", "gremlins")
+                self.assertIsNone(result.report["checks"]["go"]["mutation"]["survived"])
+
+    def test_lint_output_that_cannot_be_read_as_findings_is_not_a_clean_result(self):
+        self.write("big.go", SOURCE)
+        for report in ({}, [], {"Issues": False}, {"Issues": None}, {"Issues": [{}]}):
+            with self.subTest(report=report):
+                self.fake("golangci-lint", version="golangci-lint has version 2.15.0", report=report)
+                result = self.assert_failed("usetesting", "golangci-lint")
+                self.assertIsNone(result.report["checks"]["go"]["usetesting"]["findings"])
+
+    def test_mutant_that_is_not_viable_is_listed_and_counted(self):
+        self.write("big.go", SOURCE)
+        self.fake("gremlins", version="gremlins version 0.9.0", report=gremlins_report(
+            mutant("NOT VIABLE"), mutant("KILLED"),
+        ))
+
+        result = self.quality()
+
+        self.assertIn("big.go:4:11 NOT VIABLE CONDITIONALS_BOUNDARY", result.stdout)
+        self.assertIn("1 without a verdict", result.stdout)
+
+    def test_deleting_the_last_module_reports_neither_check_as_run(self):
+        self.write("big.go", SOURCE)
+        self.commit()
+        self.git("switch", "--quiet", "-C", "main")
+        (self.repo / "go.mod").unlink()
+        (self.repo / "big.go").unlink()
+
+        result = self.quality()
+
+        for name, field in (("mutation", "survived"), ("usetesting", "findings")):
+            check = result.report["checks"]["go"][name]
+            self.assertEqual((check["status"], check[field]), ("not_run", None))
+        self.assertIn("Go files were deleted and no module is left to check", result.stdout)
+        self.assertNotIn("0 findings", result.stdout)
+
+    def assert_process_gone(self, pid):
+        with self.assertRaises(ProcessLookupError):
+            for _ in range(50):
+                os.kill(pid, 0)
+                time.sleep(0.1)
+
+    def test_child_of_a_tool_that_has_already_exited_is_killed_at_the_time_limit(self):
+        self.write("big.go", SOURCE)
+        self.fake("gremlins", version="gremlins version 0.9.0", child=True)
+
+        self.assert_failed("mutation", "gremlins", "--timeout", "2")
+
+        self.assert_process_gone(int((self.tools / "gremlins.child").read_text()))
+
+    def test_git_discovery_counts_against_the_time_limit(self):
+        git = self.tools / "git"
+        real = git.resolve()
+        git.unlink()
+        git.write_text(f"#!{sys.executable}\nimport os, sys, time\ntime.sleep(5)\n"
+                       f"os.execv({str(real)!r}, ['git', *sys.argv[1:]])\n")
+        git.chmod(0o755)
+
+        started = time.monotonic()
+        # As in a background job, which inherits SIGINT ignored.
+        result = self.quality(
+            "--full", "--timeout", "0.5", status=1,
+            preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_IGN),
+        )
+
+        self.assertLess(time.monotonic() - started, 4)
+        self.assertIn("git ran out of time (limit 0.5 seconds)", result.stdout)
+        self.assertEqual(result.stdout.splitlines()[-1], "quality: INCOMPLETE; not available (git)")
+        self.assertEqual(result.report["status"], "failed")
+
+    def test_go_files_in_directories_the_tools_skip_are_a_gap(self):
+        # Go compiles these when a package imports them.
+        self.write("_util/util.go", "package util\n")
+        self.write("testdata/h/h.go", "package h\n")
+
+        result = self.quality()
+
+        for name in ("_util/util.go", "testdata/h/h.go"):
+            self.assertIn(f"{name} is in a directory that ./... skips, so it was not checked", result.stdout)
+        self.assertEqual(
+            result.stdout.splitlines()[-1],
+            "quality (changed since main): no checkable Go files changed; 2 gaps in what was checked, see above",
+        )
+
+    def test_lint_position_that_cannot_exist_is_not_a_clean_result(self):
+        self.write("big.go", SOURCE)
+        for file, line, column in (
+            ("big.go", 0, 1), ("big.go", -1, 1), ("big.go", 4, -1),
+        ):
+            with self.subTest(file=file, line=line, column=column):
+                issue = lint_issue(file, line)
+                issue["Pos"]["Column"] = column
+                self.fake("golangci-lint", version="golangci-lint has version 2.15.0", report={"Issues": [issue]})
+                result = self.assert_failed("usetesting", "golangci-lint")
+                self.assertIsNone(result.report["checks"]["go"]["usetesting"]["findings"])
+
+    def lint_reports(self, *positions):
+        self.fake("golangci-lint", version="golangci-lint has version 2.15.0", report={"Issues": [
+            lint_issue(file, line) for file, line in positions
+        ]})
+
+    def unplaced(self, file, line):
+        return (f"golangci-lint reported {file}:{line}, which is not a line of a file in this repository, "
+                "so it could not be placed: use t.TempDir()")
+
+    def test_lint_position_that_is_not_in_the_repository_is_named_not_dropped(self):
+        # An unchanged file's directive explains nothing about another file's position.
+        self.write("unrelated.go", "package fixture\n//line other.go:42\nconst A = 1\n")
+        self.commit()
+        self.git("switch", "--quiet", "-C", "main")
+        self.write("new_test.go", "package fixture\n\n\n")
+        self.git("add", "new_test.go")
+        for file, line in (("new_test.go", 99), ("gone.go", 1)):
+            with self.subTest(file=file):
+                self.lint_reports((file, line))
+
+                result = self.quality()
+
+                self.assertEqual(result.report["notes"], [self.unplaced(file, line)])
+                self.assertIn("1 gap in what was checked", result.stdout.splitlines()[-1])
+
+    def test_changed_file_with_a_line_directive_is_a_gap(self):
+        # Both tools then report positions that Git's changed lines cannot be matched against.
+        for directive in ("//line big.go:123\n", "/*line pretend.go:123:1*/"):
+            with self.subTest(directive=directive):
+                self.write("big.go", SOURCE.replace("func", directive + "func"))
+                self.fake("golangci-lint", version="golangci-lint has version 2.15.0", report={"Issues": [
+                    lint_issue("pretend.go", 123),
+                ]})
+
+                result = self.quality()
+
+                gap = "big.go has a //line directive, so changed lines in it may not have been checked"
+                self.assertEqual(result.report["notes"], [self.unplaced("pretend.go", 123), gap])
+                self.assertIn("2 gaps in what was checked", result.stdout.splitlines()[-1])
+                self.assertEqual(self.quality("--full").report["notes"], [self.unplaced("pretend.go", 123)])
+
+    def opened_by(self, *args):
+        """Run quality under an audit hook; return the result and every file it opened itself."""
+        log = self.scratch / "opened"
+        hook = (
+            "import os, runpy, sys\n"
+            "log = open(sys.argv.pop(1), 'w')\n"
+            "sys.addaudithook(lambda event, a: event == 'open' and not isinstance(a[0], int)"
+            " and print(os.path.realpath(os.fsdecode(a[0])), file=log, flush=True))\n"
+            "del sys.argv[0]\n"
+            "runpy.run_path(sys.argv[0], run_name='__main__')\n"
+        )
+        result = self.quality(*args, command=("-c", hook, str(log)))
+        return result, log.read_text().splitlines()
+
+    def test_lint_position_outside_the_repository_is_never_opened(self):
+        outside = self.scratch / "controlled.go"
+        self.write("new_test.go", "package fixture\n")
+        for exists in (True, False):
+            if exists:
+                outside.write_text("package fixture\n" * 200)
+            else:
+                outside.unlink()
+            for reported in ("../controlled.go", str(outside)):
+                with self.subTest(reported=reported, exists=exists):
+                    self.lint_reports((reported, 123))
+
+                    result, opened = self.opened_by()
+
+                    self.assertNotIn(str(outside.resolve()), opened)
+                    self.assertEqual(result.report["notes"], [self.unplaced(reported, 123)])
+
+    def test_changed_link_to_a_file_outside_the_repository_is_not_opened(self):
+        outside = self.scratch / "controlled.go"
+        outside.write_text("package fixture\n")
+        (self.repo / "link_test.go").symlink_to(outside)
+        self.lint_reports(("link_test.go", 1))
+
+        result, opened = self.opened_by()
+
+        self.assertNotIn(str(outside.resolve()), opened)
+        self.assertEqual(result.report["notes"], [
+            self.unplaced("link_test.go", 1),
+            "link_test.go links outside the repository, so it was not checked for //line directives",
+        ])
+
+    def test_mutant_reported_outside_the_repository_is_still_listed(self):
+        self.write("big.go", SOURCE)
+        self.fake("gremlins", version="gremlins version 0.9.0", report=gremlins_report(
+            mutant("LIVED"), file=str(self.scratch / "elsewhere.go"),
+        ))
+
+        result = self.quality()
+
+        self.assertIn("../elsewhere.go:4:11 LIVED", result.stdout)
+
+
+@unittest.skipUnless(
+    shutil.which("gremlins") and shutil.which("golangci-lint"), "needs Gremlins and golangci-lint on PATH"
+)
+class RealToolTests(unittest.TestCase):
+    CODE = "package fx\n\nfunc Adult(age int) bool {\n\treturn age >= 18\n}\n"
+    TEST = """package fx
+
+import "testing"
+
+func TestAdult(t *testing.T) {{
+\tfor age, want := range map[int]bool{{{cases}}} {{
+\t\tif Adult(age) != want {{
+\t\t\tt.Errorf("Adult(%d)", age)
+\t\t}}
+\t}}
+}}
+"""
+
+    def quality(self, cases):
+        with tempfile.TemporaryDirectory() as repo:
+            subprocess.run(["git", "init", "--quiet", "--initial-branch=main", repo], check=True)
+            identity = ["-c", "user.name=t", "-c", "user.email=t@example.com"]
+            subprocess.run(["git", "-C", repo, *identity, "commit", "--quiet", "--allow-empty", "-m", "i"], check=True)
+            Path(repo, "go.mod").write_text("module example.com/fx\n\ngo 1.27.0\n")
+            Path(repo, "age.go").write_text(self.CODE)
+            Path(repo, "age_test.go").write_text(self.TEST.format(cases=cases))
+            result = subprocess.run([str(QUALITY)], cwd=repo, capture_output=True, text=True, timeout=300)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            return result.stdout
+
+    def test_weak_test_leaves_a_survivor(self):
+        output = self.quality("30: true")
+        self.assertIn("age.go:4:13 LIVED CONDITIONALS_BOUNDARY: `return age >= 18` -> `return age > 18`", output)
+
+    def test_lint_findings_in_files_with_unusual_names_are_not_lost(self):
+        names = ["caf\u00e9_test.go", "two words_test.go"]
+        with tempfile.TemporaryDirectory() as repo:
+            subprocess.run(["git", "init", "--quiet", "--initial-branch=main", repo], check=True)
+            Path(repo, "go.mod").write_text("module example.com/fx\n\ngo 1.27.0\n")
+            identity = ["-c", "user.name=t", "-c", "user.email=t@example.com"]
+            subprocess.run(["git", "-C", repo, "add", "-A"], check=True)
+            subprocess.run(["git", "-C", repo, *identity, "commit", "--quiet", "-m", "i"], check=True)
+            for number, name in enumerate(names):
+                Path(repo, name).write_text(
+                    'package fx\n\nimport (\n\t"os"\n\t"testing"\n)\n\n'
+                    f'func TestAdded{number}(t *testing.T) {{ os.Setenv("x", "y") }}\n'
+                )
+            for state in ("untracked", "staged"):
+                if state == "staged":
+                    subprocess.run(["git", "-C", repo, "add", "-A"], check=True)
+                with self.subTest(state=state):
+                    result = subprocess.run([str(QUALITY)], cwd=repo, capture_output=True, text=True, timeout=300)
+                    for name in names:
+                        self.assertIn(f"{name}:8:", result.stdout, result.stderr)
+
+    def test_line_directive_never_gives_a_clean_result(self):
+        with tempfile.TemporaryDirectory() as repo:
+            subprocess.run(["git", "init", "--quiet", "--initial-branch=main", repo], check=True)
+            Path(repo, "go.mod").write_text("module example.com/fx\n\ngo 1.27.0\n")
+            identity = ["-c", "user.name=t", "-c", "user.email=t@example.com"]
+            subprocess.run(["git", "-C", repo, "add", "-A"], check=True)
+            subprocess.run(["git", "-C", repo, *identity, "commit", "--quiet", "-m", "i"], check=True)
+            for target in ("new_test.go:123", "pretend.go:123"):
+                with self.subTest(target=target):
+                    Path(repo, "new_test.go").write_text(
+                        f'package fx\n\nimport (\n\t"os"\n\t"testing"\n)\n\n//line {target}\n'
+                        'func TestAdded(t *testing.T) { os.Setenv("x", "y") }\n'
+                    )
+                    subprocess.run(["git", "-C", repo, "add", "-A"], check=True)
+                    result = subprocess.run([str(QUALITY)], cwd=repo, capture_output=True, text=True, timeout=300)
+                    self.assertIn("new_test.go has a //line directive", result.stdout, result.stderr)
+                    self.assertIn("in what was checked", result.stdout.splitlines()[-1])
+
+    def test_thorough_test_leaves_none(self):
+        self.assertIn("0 survived, 2 killed, 0 not covered", self.quality("17: false, 18: true, 19: true"))
+
+
+if __name__ == "__main__":
+    unittest.main()

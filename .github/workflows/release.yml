@@ -7,7 +7,7 @@
 # Example:
 #   jobs:
 #     release:
-#       uses: stbulmer/platform-pipeline/.github/workflows/release.yml@v1
+#       uses: Sandtrapio/platform-pipeline/.github/workflows/release.yml@v1
 #       with:
 #         language: go
 #         create-github-release: true

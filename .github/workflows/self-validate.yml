@@ -7,6 +7,7 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
 
 permissions:
   contents: read
@@ -14,6 +15,7 @@ permissions:
 jobs:
   lint-workflows:
     name: lint-workflows
+    if: github.event.pull_request.draft != true
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -50,7 +52,7 @@ jobs:
             workflows="$consumer/.github/workflows"
             cp .github/workflows/{ci,security}.yml "$workflows/"
             # Resolve the generated calls against the workflows under test.
-            sed -i -E 's|stbulmer/platform-pipeline/(\.github/workflows/[^ ]+)@v1$|./\1|' "$workflows/pipeline.yml"
+            sed -i -E 's|Sandtrapio/platform-pipeline/(\.github/workflows/[^ ]+)@v1$|./\1|' "$workflows/pipeline.yml"
             for workflow in ci security; do
               grep -Fxq "    uses: ./.github/workflows/$workflow.yml" "$workflows/pipeline.yml"
             done
@@ -80,6 +82,7 @@ jobs:
           grep -q "name: lint" .github/workflows/ci.yml
           grep -q "name: build" .github/workflows/ci.yml
           grep -q "name: unit-test" .github/workflows/ci.yml
+          grep -q "name: changes" .github/workflows/ci.yml
           grep -q "name: secrets" .github/workflows/security.yml
           grep -q "name: dependencies" .github/workflows/security.yml
           grep -q "name: iac" .github/workflows/security.yml
@@ -105,7 +108,7 @@ jobs:
             echo "ok: $f"
           done
 
-      - name: Test consumer scaffold
+      - name: Test consumer scaffold, draft gates and documentation-only detection
         run: python3 -m unittest discover -s tests -v
 
       - name: Pin audit (third-party actions use commit SHAs)
@@ -130,6 +133,15 @@ jobs:
     with:
       language: go
       working-directory: tests/fixtures/go
+      skip-docs-only: true
+
+  node-ci:
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+    with:
+      language: node
+      working-directory: tests/fixtures/node
 
   security:
     uses: ./.github/workflows/security.yml

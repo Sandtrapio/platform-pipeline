@@ -2,7 +2,7 @@
 
 Central principle: **Templates provide starting structure. Reusable workflows provide shared execution. GitHub rulesets provide enforcement.**
 
-This repository (`stbulmer/platform-pipeline`) is **Layer 2 — shared execution**. Application repositories call these workflows remotely; they do not copy pipeline YAML.
+This repository (`Sandtrapio/platform-pipeline`) is **Layer 2 — shared execution**. Application repositories call these workflows remotely; they do not copy pipeline YAML.
 
 ## Layers
 
@@ -31,7 +31,7 @@ Application repos keep thin callers:
 ```yaml
 jobs:
   ci:
-    uses: stbulmer/platform-pipeline/.github/workflows/ci.yml@v1
+    uses: Sandtrapio/platform-pipeline/.github/workflows/ci.yml@v1
     with:
       language: go
 ```
@@ -68,6 +68,8 @@ Caller job IDs must stay stable so rulesets can require them:
 | `security / dependencies` | `security` | `dependencies` (opt-in) |
 | `security / iac` | `security` | `iac` |
 | `release / artifact` | `release` | `artifact` |
+
+With `skip-docs-only: true`, the three `ci` checks are skipped on documentation-only pull requests and report success. Default-branch pushes also need `skip-docs-only-on-push: true`. See [Documentation-only changes](docs/CONSUMER_GUIDE.md#documentation-only-changes).
 
 ## Ownership split
 

@@ -79,6 +79,7 @@ def render_caller(branch, ref, inputs):
         "",
         "on:",
         "  pull_request:",
+        "    types: [opened, synchronize, reopened, ready_for_review]",
         "  push:",
         f"    branches: [{json.dumps(branch_pattern, ensure_ascii=False)}]",
         "",
@@ -89,7 +90,7 @@ def render_caller(branch, ref, inputs):
     for job, job_inputs in inputs.items():
         lines.extend([
             f"  {job}:",
-            f"    uses: stbulmer/platform-pipeline/.github/workflows/{job}.yml@{ref}",
+            f"    uses: Sandtrapio/platform-pipeline/.github/workflows/{job}.yml@{ref}",
             "    permissions:",
             "      contents: read",
             "    with:",
