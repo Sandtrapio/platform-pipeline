@@ -785,6 +785,34 @@ class PythonTests(Harness):
 
                 self.assertIsNone(result.report["checks"]["python"]["ruff"]["findings"])
 
+    @unittest.skipIf(os.geteuid() == 0, "root can open any directory")
+    def test_directory_that_cannot_be_opened_is_not_a_clean_result(self):
+        hidden = self.repo / "tests"
+        hidden.mkdir()
+        self.addCleanup(hidden.chmod, 0o755)
+        for case in ("untracked", "staged"):
+            self.write("tests/test_hidden.py", "a = 1\n")
+            if case == "staged":
+                self.git("add", "tests")
+            hidden.chmod(0)
+            for args in ((), ("--full",)):
+                with self.subTest(case=case, args=args):
+                    result = self.quality(*args, status=1)
+
+                    lint = result.report["checks"]["python"]["ruff"]
+                    self.assertEqual((lint["status"], lint["findings"]), ("failed", None))
+                    self.assertIn("tests", lint["reason"])
+            hidden.chmod(0o755)
+
+    def test_line_ending_warning_from_git_is_not_a_missing_file(self):
+        self.write("tests/test_age.py", "a = 1\n")
+        self.commit()
+        self.git("config", "core.autocrlf", "true")
+        self.write("tests/test_age.py", "a = 2\n")
+        for args in ((), ("--full",)):
+            with self.subTest(args=args):
+                self.quality(*args)
+
     def assert_no_mutation_claim(self, result):
         mutation = result.report["checks"]["python"]["mutation"]
         self.assertEqual(mutation["status"], "not_run")
