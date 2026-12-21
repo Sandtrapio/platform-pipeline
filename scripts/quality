@@ -21,10 +21,6 @@ LISTED_STATUSES = ("LIVED", "NOT COVERED", *NO_VERDICT_STATUSES)
 # A status that is not one of these is a result this script cannot count.
 KNOWN_STATUSES = ("KILLED", "SKIPPED", "ERRORED", "RUNNABLE", *LISTED_STATUSES)
 LINE_DIRECTIVE = re.compile(r"^//line [^\n]*:\d+|/\*line [^\n]*?:\d+\*/", re.MULTILINE)
-# The rules Ruff 0.17.8 enables for --select PT --ignore PT018. A test compares this with Ruff itself.
-PT_RULES = frozenset(f"PT{number:03}" for number in (
-    1, 2, 3, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 30, 31,
-))
 TOOLS = {
     "gremlins": ("0.9.0", "go install github.com/go-gremlins/gremlins/cmd/gremlins@v0.9.0"),
     "golangci-lint": ("2.15.0", "go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0"),
@@ -89,11 +85,11 @@ def require(tool, cwd, deadline):
     return path
 
 
-def run(command, cwd, deadline=None, errors="replace"):
+def run(command, cwd, deadline=None, text=True):
     """Run a command in its own process group, so that nothing it starts outlives the limit."""
     process = subprocess.Popen(
         command, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        start_new_session=True,
+        text=text, errors="replace" if text else None, start_new_session=True,
     )
     try:
         timeout = None if deadline is None else max(0, deadline.at - time.monotonic())
@@ -104,10 +100,7 @@ def run(command, cwd, deadline=None, errors="replace"):
     finally:
         # Even when the leader has exited, something it started may still be running.
         stop(process)
-    # Not text mode, which turns a carriage return into a newline, even in the name of a file.
-    return subprocess.CompletedProcess(
-        command, process.returncode, stdout.decode(errors=errors), stderr.decode(errors=errors),
-    )
+    return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
 
 
 def stop(process):
@@ -129,8 +122,7 @@ def stop(process):
 
 
 def git(repo, deadline, *args):
-    # A name Git lists has to lead back to its file, also when it is not UTF-8.
-    result = run(["git", *args], repo, deadline, errors="surrogateescape")
+    result = run(["git", *args], repo, deadline)
     if result.returncode != 0:
         raise ValueError(f"git {args[0]} failed: {result.stderr.strip()}")
     return result.stdout
@@ -355,39 +347,15 @@ def write_report(path, report):
         path.write_text(json.dumps(report, indent=2) + "\n")
 
 
-def list_names(repo, deadline, unlisted, *args):
-    """The names a Git command lists. What it says it could not list is added to unlisted."""
-    # core.safecrlf: a warning about line endings is not about a missing name.
-    result = run(["git", "-c", "core.safecrlf=false", *args], repo, deadline, errors="surrogateescape")
-    if result.returncode != 0:
-        raise ValueError(f"git {args[0]} failed: {result.stderr.strip()}")
-    # Git exits 0 when it cannot open a directory, and only this says so.
-    if unlisted is not None and result.stderr.strip():
-        unlisted.append(printable(result.stderr.strip()))
-    return [name for name in result.stdout.split("\0") if name]
+def changed_files(repo, base, deadline):
+    tracked = git(repo, deadline, "diff", "-z", "--name-only", "--merge-base", base)
+    untracked = git(repo, deadline, "ls-files", "-z", "--others", "--exclude-standard")
+    return [name for name in (tracked + untracked).split("\0") if name]
 
 
-def is_gone(path):
-    """Whether there is nothing at a path. One that cannot be looked up is not gone."""
-    try:
-        path.lstat()
-    except (FileNotFoundError, NotADirectoryError):
-        return True
-    except OSError:
-        return False
-    return False
-
-
-def changed_files(repo, base, deadline, unlisted=None):
-    return [
-        *list_names(repo, deadline, unlisted, "diff", "-z", "--name-only", "--merge-base", base),
-        *list_names(repo, deadline, unlisted, "ls-files", "-z", "--others", "--exclude-standard"),
-    ]
-
-
-def all_files(repo, deadline, unlisted):
-    listed = list_names(repo, deadline, unlisted, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
-    return [name for name in listed if not is_gone(repo / name)]
+def all_files(repo, deadline):
+    listed = git(repo, deadline, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
+    return [name for name in listed.split("\0") if name and (repo / name).is_file()]
 
 
 def attempt(check, tool, fields, *args):
@@ -437,12 +405,7 @@ def build_notes(repo, modules, lint_tags, deadline):
     return notes
 
 
-def check_go(repo, files, base, lint_tags, deadline, unlisted):
-    # Of the whole repository, only what is there to read: not a link to a directory or one that cannot be looked up.
-    if base is None:
-        files = [name for name in files if os.path.lexists(repo / name) and not os.path.isdir(repo / name)]
-    if not files:
-        return {}, []
+def check_go(repo, files, base, lint_tags, deadline):
     # The tools skip these directories, but Go compiles what it imports from _ and testdata ones.
     # A file whose own name starts with _ or . is never compiled.
     skipped = [
@@ -501,12 +464,6 @@ def is_python_test(name):
             or any(part in ("test", "tests") for part in path.parts[:-1]))
 
 
-def lines_match_git(path):
-    """Whether Ruff's line numbers in this file are also Git's."""
-    # Git shows a link as the one line naming its target, and does not end a line at a lone carriage return.
-    return not path.is_symlink() and b"\r" not in path.read_bytes().replace(b"\r\n", b"")
-
-
 def read_test_file(repo, name):
     """The content of a test file, for one that Ruff can be shown to check."""
     # Ruff writes names as UTF-8, so it would report a name that is not under one that another file can have.
@@ -535,13 +492,62 @@ def read_position(entry, field, widths):
     return row, column
 
 
-def ruff_check(repo, tests, unlisted, base, deadline):
-    """Lint the test files. There is a result only if each one is shown to have been checked."""
-    if unlisted:
-        missing = "\n".join(unlisted)
-        raise CheckFailed("git", f"git could not list every file, so a test file may be missing:\n{missing}")
+def exact_records(repo, deadline, *args):
+    """The NUL-ended records of a Git command, byte for byte as names on disk are, which git() does not keep."""
+    result = run(["git", *args], repo, deadline, text=False)
+    if result.returncode != 0:
+        raise ValueError(f"git {args[0]} failed: {result.stderr.decode(errors='replace').strip()}")
+    return [os.fsdecode(record) for record in result.stdout.split(b"\0") if record]
+
+
+def test_files(repo, deadline):
+    """Every Python test file in the working tree. It is walked, not asked of Git, which can leave files out."""
+    def listed(*args):
+        return exact_records(repo, deadline, "ls-files", "-z", *args)
+
+    # What is not to be entered. Whatever is missing from these lists is checked anyway.
+    skipped = {name.rstrip("/") for name in listed("--others", "--ignored", "--exclude-standard", "--directory")}
+    # Another repository: one that Git lists as a directory, or a submodule.
+    skipped |= {name.rstrip("/") for name in listed("--others", "--exclude-standard") if name.endswith("/")}
+    skipped |= {record.split("\t", 1)[1] for record in listed("--stage") if record.startswith("160000 ")}
+    tests, directories = [], [""]
+    while directories:
+        deadline.check("ruff")
+        directory = directories.pop()
+        try:
+            with os.scandir(repo / directory) as entries:
+                for entry in entries:
+                    name = f"{directory}/{entry.name}" if directory else entry.name
+                    if entry.name == ".git" or name in skipped:
+                        continue
+                    if not entry.is_dir(follow_symlinks=False):
+                        if name.endswith(".py") and is_python_test(name):
+                            tests.append(name)
+                    else:
+                        directories.append(name)
+        except OSError as error:
+            raise CheckFailed("ruff", f"ruff cannot check {printable(directory) or '.'}: {error.strerror}")
+    return sorted(tests)
+
+
+def enabled_rules(command, file, repo, deadline):
+    """The codes of the rules this Ruff says are enabled for this run."""
+    result = run([*command, "--show-settings", "--", file], repo, deadline)
+    listed = re.search(r"^linter\.rules\.enabled = \[(.*?)^\]", result.stdout, re.MULTILINE | re.DOTALL)
+    rules = set(re.findall(r"\((PT\d+)\)", listed.group(1))) if listed else set()
+    if result.returncode != 0 or result.stderr.strip() or not rules:
+        raise CheckFailed("ruff", f"ruff did not say which rules are enabled:\n{output_tail(result)}")
+    return rules
+
+
+def ruff_check(repo, wanted, deadline):
+    """Lint every test file. There is a result only if each one is shown to have been checked."""
+    # Walked even when not wanted: Git lists nothing in a directory it cannot open, and the walk fails there.
+    tests = test_files(repo, deadline)
+    if not wanted:
+        raise NotRun("no Python files changed")
     if not tests:
-        raise NotRun("no test files" if base is None else "no test files changed")
+        raise NotRun("no test files")
     contents, unchecked = {}, []
     for name in tests:
         try:
@@ -553,14 +559,13 @@ def ruff_check(repo, tests, unlisted, base, deadline):
         raise CheckFailed("ruff", "\n".join(unchecked))
     path = require("ruff", repo, deadline)
     # --isolated: as with golangci-lint, the repository's own settings do not change what is checked.
-    result = run(
-        [path, "check", "--isolated", "--no-cache", "--select", "PT", "--ignore", "PT018",
-         # ./ keeps a path that starts with @ from being read as a file of arguments.
-         "--output-format", "json", "--exit-zero", "--", *(f"./{name}" for name in tests)],
-        repo, deadline,
-    )
+    command = [path, "check", "--isolated", "--no-cache", "--select", "PT", "--ignore", "PT018"]
+    # ./ keeps a path that starts with @ from being read as a file of arguments.
+    files = [f"./{name}" for name in tests]
+    rules = enabled_rules(command, files[0], repo, deadline)
+    result = run([*command, "--output-format", "json", "--exit-zero", "--", *files], repo, deadline)
     widths = {name: line_widths(content) for name, content in contents.items()}
-    entries = []
+    findings = []
     try:
         if result.returncode != 0:
             raise ValueError
@@ -569,7 +574,7 @@ def ruff_check(repo, tests, unlisted, base, deadline):
             file = from_root(repo, repo, expect(entry["filename"], str))
             code, message = expect(entry["code"], str), expect(entry["message"], str)
             # Ruff reports a file it cannot read or parse as a finding, and checks none of its rules.
-            if code not in PT_RULES:
+            if code not in rules:
                 raise CheckFailed("ruff", f"ruff could not check {file}: {code} {message}")
             if file not in widths:
                 raise ValueError
@@ -577,7 +582,7 @@ def ruff_check(repo, tests, unlisted, base, deadline):
             end = read_position(entry, "end_location", widths[file])
             if (line, column) > end:
                 raise ValueError
-            entries.append((end[0], {"file": file, "line": line, "column": column, "message": f"{code} {message}"}))
+            findings.append({"file": file, "line": line, "column": column, "message": f"{code} {message}"})
     # RecursionError: JSON nested too deeply to read.
     except (ValueError, KeyError, TypeError, RecursionError):
         raise CheckFailed("ruff", f"ruff exited {result.returncode} without readable results:\n{output_tail(result)}")
@@ -585,37 +590,24 @@ def ruff_check(repo, tests, unlisted, base, deadline):
     if result.stderr.strip():
         warnings = "\n".join(result.stderr.strip().splitlines()[-15:])
         raise CheckFailed("ruff", f"ruff warned, so it may not have checked everything:\n{warnings}")
-    if base is None:
-        deadline.check("ruff")
-        return {"findings": [finding for _, finding in entries]}
-    # None, for an untracked file or one Git numbers differently, lists every finding in it.
-    changed = {
-        file: changed_lines(repo, base, file, deadline) if lines_match_git(repo / file) else None
-        for file in {finding["file"] for _, finding in entries}
-    }
-    # A rule can point at the first line of a block when the change is further down in it.
-    findings = []
-    for end, finding in entries:
-        deadline.check("ruff")
-        if changed[finding["file"]] is None or any(finding["line"] <= n <= end for n in changed[finding["file"]]):
-            findings.append(finding)
     deadline.check("ruff")
     return {"findings": findings}
 
 
-def check_python(repo, files, base, lint_tags, deadline, unlisted):
-    # A deleted file leaves nothing to check, also when a directory has taken its name; a link is a file to
-    # check wherever it leads. A merge conflict lists a file more than once.
-    tests = [
-        name for name in dict.fromkeys(files)
-        if is_python_test(name) and not is_gone(repo / name)
-        and (os.path.islink(repo / name) or not os.path.isdir(repo / name))
-    ]
+def check_python(repo, files, base, lint_tags, deadline):
     fields = ("survived", "killed", "not_covered", "no_verdict", "mutants")
+    try:
+        lint = attempt(ruff_check, "ruff", ("findings",), repo, base is None or bool(files), deadline)
+    # Whatever else goes wrong here costs this result only: the Go checks still have to run.
+    except Exception as error:
+        lint = {"status": "failed", "tool": "ruff", "reason": f"the Python lint failed: {error}", "findings": None}
+    # The lint finds its own test files; files says only whether any Python changed.
+    if lint["status"] == "not_run" and not files:
+        return {}, []
     return {
         # Said outright, with no counts: nothing was mutated, which is not the same as nothing surviving.
         "mutation": {"status": "not_run", "reason": "not done for Python", **dict.fromkeys(fields)},
-        "ruff": attempt(ruff_check, "ruff", ("findings",), repo, tests, unlisted, base, deadline),
+        "ruff": lint,
     }, []
 
 
@@ -654,20 +646,23 @@ def summarise_language(parts, checks):
 def check_repository(args):
     deadline = Deadline(args.timeout)
     repo = Path(git(Path.cwd(), deadline, "rev-parse", "--show-toplevel").strip())
-    unlisted = []
     if args.full:
-        base, scope, files = None, "whole repository", all_files(repo, deadline, unlisted)
+        base, scope, files = None, "whole repository", all_files(repo, deadline)
     else:
         name = default_branch(repo, deadline)
         base = git(repo, deadline, "merge-base", name, "HEAD").strip()
-        scope, files = f"changed since {name}", changed_files(repo, base, deadline, unlisted)
+        scope, files = f"changed since {name}", changed_files(repo, base, deadline)
 
     checks, notes = {}, []
     for language, (suffix, check) in LANGUAGES.items():
         sources = [name for name in files if name.endswith(suffix)]
-        # A test file that Git could not list is not in sources, so Python is checked for that too.
-        if sources or (unlisted and language == "python"):
-            results, more = check(repo, sources, base, args.lint_tags, deadline, unlisted)
+        # Python looks for its test files itself, whatever Git lists.
+        if sources or language == "python":
+            started = time.monotonic()
+            results, more = check(repo, sources, base, args.lint_tags, deadline)
+            # Go keeps the whole time limit, whatever the Python lint used.
+            if language == "python":
+                deadline.at += time.monotonic() - started
             if results:
                 checks[language] = results
             notes += more

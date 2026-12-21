@@ -1,7 +1,5 @@
 import json
 import os
-import runpy
-import re
 from pathlib import Path
 import shutil
 import signal
@@ -25,6 +23,10 @@ args = sys.argv[1:]
 if "--version" in args:
     print(plan["version"])
     sys.exit(plan.get("version_exit", 0))
+if "--show-settings" in args:
+    print(plan.get("settings", "linter.rules.enabled = [\\n\\ta (PT011),\\n\\tb (PT012),\\n]"))
+    sys.stderr.write(plan.get("settings_stderr", ""))
+    sys.exit(plan.get("settings_exit", 0))
 with open(__file__ + ".calls", "a") as calls:
     calls.write(json.dumps({{"args": args, "cwd": os.getcwd()}}) + "\\n")
 print(plan.get("output", ""), flush=True)
@@ -810,21 +812,20 @@ class PythonTests(Harness):
             hidden.chmod(0)
             for args in ((), ("--full",)):
                 with self.subTest(case=case, args=args):
+                    (self.scratch / "report.json").unlink(missing_ok=True)
+
                     result = self.quality(*args, status=1)
 
+                    # With --full, the file list that Go shares stops on a tracked file it cannot look up.
+                    # From Python 3.14 is_file() no longer raises there, and the run goes on.
+                    if case == "staged" and args and sys.version_info < (3, 14):
+                        self.assertIsNone(result.report)
+                        self.assertIn("tests/test_hidden.py", result.stderr)
+                        continue
                     lint = result.report["checks"]["python"]["ruff"]
                     self.assertEqual((lint["status"], lint["findings"]), ("failed", None))
                     self.assertIn("tests", lint["reason"])
             hidden.chmod(0o755)
-
-    def test_line_ending_warning_from_git_is_not_a_missing_file(self):
-        self.write("tests/test_age.py", "a = 1\n")
-        self.commit()
-        self.git("config", "core.autocrlf", "true")
-        self.write("tests/test_age.py", "a = 2\n")
-        for args in ((), ("--full",)):
-            with self.subTest(args=args):
-                self.quality(*args)
 
     def test_link_to_a_directory_is_not_go_source(self):
         self.write("tests/test_ok.py", "a = 1\n")
@@ -847,6 +848,200 @@ class PythonTests(Harness):
                 args_given = self.calls("ruff")[-1]["args"]
                 self.assertEqual(args_given[args_given.index("--") + 1:], ["./test_api.py/test_ok.py"])
 
+    def test_test_file_that_git_leaves_out_of_its_lists_without_a_word_is_still_linted(self):
+        self.write("tests/test_left_out.py", "a = 1\n")
+        self.write("pkg/age.py", "a = 1\n")
+        self.git("add", "pkg")
+        real = os.readlink(self.tools / "git")
+        (self.tools / "git").unlink()
+        (self.tools / "git").write_text(
+            f'#!/bin/sh\ncase "$*" in *--ignored*) ;; *--others*) exit 0;; esac\nexec {real} "$@"\n'
+        )
+        (self.tools / "git").chmod(0o755)
+        for args in ((), ("--full",)):
+            with self.subTest(args=args):
+                self.quality(*args)
+
+                given = self.calls("ruff")[-1]["args"]
+                self.assertEqual(given[given.index("--") + 1:], ["./tests/test_left_out.py"])
+
+    @unittest.skipIf(os.geteuid() == 0, "root can open any directory")
+    def test_ignored_directory_is_not_opened(self):
+        self.write(".gitignore", "data/\n")
+        self.write("data/test_x.py", "a = 1\n")
+        self.write("tests/test_age.py", "a = 1\n")
+        (self.repo / "data").chmod(0)
+        self.addCleanup((self.repo / "data").chmod, 0o755)
+
+        self.quality()
+
+        given = self.calls("ruff")[0]["args"]
+        self.assertEqual(given[given.index("--") + 1:], ["./tests/test_age.py"])
+
+    def test_broken_go_link_is_left_out_of_the_whole_repository_as_on_main(self):
+        self.write("tests/test_ok.py", "a = 1\n")
+        os.symlink("nowhere", self.repo / "gone.go")
+
+        result = self.quality("--full")
+
+        self.assertEqual(list(result.report["checks"]), ["python"])
+
+    def test_only_a_rule_that_this_ruff_says_is_enabled_is_accepted(self):
+        self.change()
+        name = str(self.repo.resolve() / "tests/test_age.py")
+        enabled = "linter.rules.enabled = [\n\ta-rule (PT011),\n]\nlinter.rules.should_fix = [\n\tother (PT012),\n]\n"
+        refused = {
+            "not among the enabled": {"settings": enabled, "report": [ruff_finding(name, 2, "PT012")]},
+            "no list of rules": {"settings": "Resolved settings", "report": []},
+            "empty list of rules": {"settings": "linter.rules.enabled = [\n]\n", "report": []},
+            "settings that failed": {"settings_exit": 2, "report": []},
+        }
+        for case, plan in refused.items():
+            with self.subTest(case=case):
+                self.ruff(**plan)
+
+                result = self.quality(status=1)
+
+                self.assertIsNone(result.report["checks"]["python"]["ruff"]["findings"])
+
+    def test_directory_named_git_does_not_make_another_repository_of_its_parent(self):
+        (self.repo / "tests/unit/.git").mkdir(parents=True)
+        self.write("tests/unit/test_a.py", "a = 1\n")
+        for args in ((), ("--full",)):
+            with self.subTest(args=args):
+                self.quality(*args)
+
+                given = self.calls("ruff")[-1]["args"]
+                self.assertEqual(given[given.index("--") + 1:], ["./tests/unit/test_a.py"])
+
+    def test_files_of_another_repository_are_not_linted(self):
+        self.write("tests/test_a.py", "a = 1\n")
+        for nested in ("vendored", "module"):
+            self.write(f"{nested}/test_theirs.py", "a = 1\n")
+            self.git("init", "--quiet", nested)
+        self.git("-C", "module", "add", "-A")
+        self.git("-C", "module", "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "--quiet", "-m", "i")
+        commit = subprocess.check_output(["git", "-C", self.repo / "module", "rev-parse", "HEAD"], text=True).strip()
+        self.git("update-index", "--add", "--cacheinfo", f"160000,{commit},module")
+        for args in ((), ("--full",)):
+            with self.subTest(args=args):
+                self.quality(*args)
+
+                given = self.calls("ruff")[-1]["args"]
+                self.assertEqual(given[given.index("--") + 1:], ["./tests/test_a.py"])
+
+    def test_pipe_in_place_of_a_test_file_is_not_opened(self):
+        self.write("test_hang.py", "a = 1\n")
+        self.commit()
+        self.git("branch", "--quiet", "--force", "main", "HEAD")
+        (self.repo / "test_hang.py").unlink()
+        os.mkfifo(self.repo / "test_hang.py")
+        for args in ((), ("--full",)):
+            with self.subTest(args=args):
+                result = self.quality("--timeout", "10", *args, status=1)
+
+                self.assertIsNone(result.report["checks"]["python"]["ruff"]["findings"])
+
+    def test_warning_while_ruff_lists_its_rules_is_not_a_clean_result(self):
+        self.change()
+        self.ruff(settings_stderr="warning: could not load settings\n")
+
+        result = self.quality(status=1)
+
+        self.assertIsNone(result.report["checks"]["python"]["ruff"]["findings"])
+
+    def committed_test_file(self, content="a = 1\n# before\n"):
+        self.write("tests/test_age.py", content)
+        self.commit()
+        self.git("branch", "--quiet", "--force", "main", "HEAD")
+        return str(self.repo.resolve() / "tests/test_age.py")
+
+    def git_shim(self, case, do):
+        real = os.readlink(self.tools / "git")
+        (self.tools / "git").unlink()
+        (self.tools / "git").write_text(f'#!/bin/sh\ncase "$*" in {case}) {do};; esac\nexec {real} "$@"\n')
+        (self.tools / "git").chmod(0o755)
+
+    def test_finding_on_an_unchanged_line_of_an_unchanged_test_file_is_listed(self):
+        name = self.committed_test_file()
+        self.write("pkg/age.py", "a = 1\n")
+        self.ruff(ruff_finding(name, 1))
+
+        result = self.quality()
+
+        self.assertIn("tests/test_age.py:1:1 ruff: PT011", result.stdout)
+
+    def test_overlooked_edit_is_listed_although_git_shows_a_staged_one(self):
+        name = self.committed_test_file()
+        self.write("tests/test_age.py", "a = 1\n# after\n")
+        self.git("add", "tests")
+        self.git("update-index", "--assume-unchanged", "tests/test_age.py")
+        self.write("tests/test_age.py", "a = 2\n# after\n")
+        self.ruff(ruff_finding(name, 1))
+
+        result = self.quality()
+
+        self.assertIn("tests/test_age.py:1:1 ruff: PT011", result.stdout)
+
+    def test_git_that_gives_no_hashes_cannot_drop_a_changed_test(self):
+        name = self.committed_test_file()
+        self.write("tests/test_age.py", "a = 1\nb = 3\n")
+        self.git_shim('"hash-object -- "*', "exit 0")
+        self.ruff(ruff_finding(name, 2))
+
+        result = self.quality()
+
+        self.assertIn("tests/test_age.py:2:1 ruff: PT011", result.stdout)
+
+    def test_filter_of_an_unchanged_test_is_not_run_and_cannot_stop_the_go_checks(self):
+        self.write(".gitattributes", "test_x.py filter=demo\n")
+        self.write("test_x.py", "a = 1\n")
+        self.commit()
+        self.git("branch", "--quiet", "--force", "main", "HEAD")
+        self.git("update-index", "--assume-unchanged", "test_x.py")
+        self.git("config", "filter.demo.clean", "false")
+        self.git("config", "filter.demo.required", "true")
+        self.write("big.go", SOURCE)
+
+        result = self.quality()
+
+        self.assertIn("0 survived, 1 killed", result.stdout)
+        self.assertEqual(list(result.report["checks"]), ["go"])
+
+    def test_change_of_mode_alone_starts_the_lint(self):
+        self.committed_test_file()
+        (self.repo / "tests/test_age.py").chmod(0o755)
+
+        self.quality()
+
+        self.assertEqual(self.calls("ruff")[0]["args"][-1], "./tests/test_age.py")
+
+    def assert_python_failed_and_go_ran(self, result):
+        lint = result.report["checks"]["python"]["ruff"]
+        self.assertEqual((lint["status"], lint["findings"]), ("failed", None))
+        self.assertEqual(result.report["checks"]["go"]["mutation"]["status"], "ok")
+
+    def test_ruff_that_cannot_be_started_does_not_stop_the_go_checks(self):
+        self.change()
+        self.write("big.go", SOURCE)
+        (self.tools / "ruff").write_text("#!/nowhere\n")
+
+        self.assert_python_failed_and_go_ran(self.quality(status=1))
+
+    def test_git_failing_for_the_python_lint_does_not_stop_the_go_checks(self):
+        self.change()
+        self.write("big.go", SOURCE)
+        self.git_shim('*--stage*', "echo broken >&2; exit 1")
+
+        self.assert_python_failed_and_go_ran(self.quality(status=1))
+
+    def test_ruff_that_uses_up_the_time_limit_does_not_take_it_from_go(self):
+        self.change()
+        self.write("big.go", SOURCE)
+        self.ruff(sleep=30)
+
+        self.assert_python_failed_and_go_ran(self.quality("--timeout", "3", status=1))
+
     def assert_no_mutation_claim(self, result):
         mutation = result.report["checks"]["python"]["mutation"]
         self.assertEqual(mutation["status"], "not_run")
@@ -868,7 +1063,7 @@ class PythonTests(Harness):
         )
         self.assert_no_mutation_claim(result)
 
-    def test_ruff_gets_the_changed_test_files_and_the_pt_rules_without_pt018(self):
+    def test_ruff_gets_every_test_file_and_the_pt_rules_without_pt018(self):
         self.write("tests/test_old.py", "x = 1\n")
         self.commit()
         self.git("branch", "--quiet", "--force", "main", "HEAD")
@@ -880,24 +1075,11 @@ class PythonTests(Harness):
 
         args = self.calls("ruff")[0]["args"]
         # With ./ in front, Ruff cannot take a path that starts with @ for a file of arguments.
-        self.assertEqual(args[args.index("--") + 1:], ["./conftest.py", "./pkg/age_test.py", "./tests/test_age.py"])
+        self.assertEqual(args[args.index("--") + 1:], ["./conftest.py", "./pkg/age_test.py", "./tests/test_age.py", "./tests/test_old.py"])
         for option, value in (("--select", "PT"), ("--ignore", "PT018")):
             self.assertEqual(args[args.index(option) + 1], value)
         self.assertIn("--isolated", args)
         self.assertIn("--no-cache", args)
-
-    def test_lint_findings_are_limited_to_changed_lines(self):
-        self.write("tests/test_age.py", "a = 1\nb = 2\n")
-        self.commit()
-        self.git("branch", "--quiet", "--force", "main", "HEAD")
-        self.write("tests/test_age.py", "a = 1\nb = 3\n")
-        name = str(self.repo.resolve() / "tests/test_age.py")
-        self.ruff(ruff_finding(name, 1), ruff_finding(name, 2))
-
-        result = self.quality()
-
-        self.assertIn("tests/test_age.py:2:1", result.stdout)
-        self.assertNotIn("tests/test_age.py:1:1", result.stdout)
 
     def test_source_only_change_needs_no_ruff_and_reports_nothing_as_zero(self):
         (self.tools / "ruff").unlink()
@@ -907,7 +1089,7 @@ class PythonTests(Harness):
 
         self.assert_no_mutation_claim(result)
         self.assertIsNone(result.report["checks"]["python"]["ruff"]["findings"])
-        self.assertIn("ruff: not run (no test files changed)", result.stdout)
+        self.assertIn("ruff: not run (no test files)", result.stdout)
 
     def test_ruff_that_did_not_run_is_not_a_clean_result(self):
         self.change()
@@ -975,37 +1157,6 @@ class PythonTests(Harness):
         self.assertEqual(result.report["checks"]["python"]["ruff"]["findings"], [])
         self.assertEqual(result.report["checks"]["go"]["mutation"]["status"], "failed")
 
-    def test_finding_that_spans_a_changed_line_is_listed(self):
-        self.write("tests/test_age.py", "a = 1\nb = 2\nc = 3\n")
-        self.commit()
-        self.git("branch", "--quiet", "--force", "main", "HEAD")
-        self.write("tests/test_age.py", "a = 1\nb = 2\nc = 4\n")
-        self.ruff(ruff_finding(str(self.repo.resolve() / "tests/test_age.py"), 1, "PT012", end=3))
-
-        result = self.quality()
-
-        self.assertIn("tests/test_age.py:1:1 ruff: PT012", result.stdout)
-
-    def test_git_failing_while_findings_are_placed_is_named_as_git(self):
-        self.write("tests/test_age.py", "a = 1\n")
-        self.ruff(ruff_finding(str(self.repo.resolve() / "tests/test_age.py"), 1))
-        self.commit()
-        real = os.readlink(self.tools / "git")
-        (self.tools / "git").unlink()
-        (self.tools / "git").write_text(
-            f'#!/bin/sh\ncase "$*" in *--unified=0*) echo broken >&2; exit 1;; esac\nexec {real} "$@"\n'
-        )
-        (self.tools / "git").chmod(0o755)
-
-        result = subprocess.run(
-            [sys.executable, str(QUALITY)], cwd=self.repo, env={**os.environ, "PATH": str(self.tools)},
-            capture_output=True, text=True, timeout=60,
-        )
-
-        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertIn("git diff failed: broken", result.stderr)
-        self.assertNotIn("0 findings", result.stdout)
-
     def test_deleting_python_files_is_reported_as_nothing_to_run(self):
         self.write("tests/test_old.py", "")
         self.commit()
@@ -1014,7 +1165,7 @@ class PythonTests(Harness):
 
         result = self.quality()
 
-        self.assertIn("ruff: not run (no test files changed)", result.stdout)
+        self.assertIn("ruff: not run (no test files)", result.stdout)
         self.assert_no_mutation_claim(result)
 
     def test_both_languages_are_named_in_the_summary(self):
@@ -1064,21 +1215,6 @@ class RealRuffTests(unittest.TestCase):
                 self.assertIn(b"PT011", result.stdout)
                 self.assertIn(b"ruff: 1 finding", result.stdout)
 
-    def test_finding_is_listed_where_git_cannot_say_which_line_changed(self):
-        with tempfile.TemporaryDirectory() as repo:
-            git = ["git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@example.com"]
-            subprocess.run(["git", "init", "--quiet", "--initial-branch=main", repo], check=True)
-            test = Path(repo, "test_cr.py")
-            # Ruff counts four lines here and Git one.
-            test.write_bytes(self.BROAD.replace(b"\n", b"\r"))
-            subprocess.run([*git, "add", "-A"], check=True)
-            subprocess.run([*git, "commit", "--quiet", "-m", "i"], check=True)
-            test.write_bytes(test.read_bytes().replace(b'int("x")', b'int("y")'))
-
-            result = subprocess.run([str(QUALITY)], cwd=repo, capture_output=True, timeout=300)
-
-            self.assertIn(b"ruff: 1 finding", result.stdout, result.stderr)
-
     def test_name_that_is_not_utf8_is_not_a_clean_result(self):
         for args in ((), ("--full",)):
             with self.subTest(args=args):
@@ -1102,18 +1238,6 @@ class RealRuffTests(unittest.TestCase):
             result = subprocess.run([str(QUALITY)], cwd=repo, capture_output=True, timeout=300)
 
             self.assertIn(b"ruff: 1 finding", result.stdout, result.stderr)
-
-    def test_rules_accepted_from_ruff_are_the_ones_the_pinned_release_enables(self):
-        with tempfile.TemporaryDirectory() as scratch:
-            Path(scratch, "a.py").write_text("")
-            settings = subprocess.run(
-                ["ruff", "check", "--isolated", "--no-cache", "--select", "PT", "--ignore", "PT018",
-                 "--show-settings", "a.py"],
-                cwd=scratch, capture_output=True, text=True, check=True, timeout=60,
-            ).stdout
-        enabled = re.search(r"^linter\.rules\.enabled = \[(.*?)^\]", settings, re.MULTILINE | re.DOTALL).group(1)
-
-        self.assertEqual(set(runpy.run_path(str(QUALITY))["PT_RULES"]), set(re.findall(r"\((PT\d+)\)", enabled)))
 
     def test_broad_raises_is_found_composite_assertion_is_not_and_nothing_is_written(self):
         with tempfile.TemporaryDirectory() as repo:

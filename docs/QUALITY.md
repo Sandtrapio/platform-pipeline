@@ -27,16 +27,16 @@ quality-check --json /tmp/q.json     # also write the result as JSON
 | --- | --- |
 | `--full` | Check the whole repository, not only the changes. |
 | `--json FILE` | Write the result to `FILE`. Put it outside the repository, or it counts as a change. |
-| `--timeout SECONDS` | Time limit for the whole run. Default 300. |
+| `--timeout SECONDS` | Time limit for the run. Default 300. The Python lint runs first and its time is not taken from Go's, so a run with both can take up to twice as long. |
 | `--lint-tags TAGS` | Comma-separated build tags for the linter, for example `integration,smoke`. |
 
-"Changed" means every difference from the merge base with `origin/HEAD` (else `origin/main`, `origin/master`, `main`, `master`), including staged, unstaged and untracked files. The script does not fetch.
+"Changed" means every difference from the merge base with `origin/HEAD` (else `origin/main`, `origin/master`, `main`, `master`), including staged, unstaged and untracked files. The script does not fetch. The Python lint does not narrow to the changes: see [Python](#python).
 
 ## Python
 
-Python gets lint only: Ruff's `PT` rules without `PT018`, on changed test files. A test file is `test_*.py`, `*_test.py`, `conftest.py` or anything under a `test` or `tests` directory. A finding is listed if any line it spans changed, and the repository's own Ruff settings are ignored. In a file with a lone carriage return, or one that is a link, Git cannot say which lines changed, so all its findings are listed.
+Python gets lint only: Ruff's `PT` rules without `PT018`, on **every test file in the repository**, and every finding is reported, also one that was there before the change. It runs when Git lists a changed or untracked `.py` file, and with `--full`. A test file is `test_*.py`, `*_test.py`, `conftest.py` or anything under a `test` or `tests` directory. The test files are found by reading the working tree. Ignored files, submodules and other repositories inside this one are left out, and the repository's own Ruff settings are ignored.
 
-The Python lint gives a result only if the pinned Ruff ran, every changed test file was checked, and every finding was understood, within the time limit. Otherwise it fails, with `null` findings. A file Ruff cannot be shown to have checked fails it: a name that is not UTF-8, an unreadable file, a directory that Git cannot open (so a test file in it may be missing), a link that does not lead to a file inside the repository, a file Ruff cannot parse, or anything Ruff writes to stderr. So does a finding for a rule that Ruff 0.17.8 does not enable. Ruff reads the files and writes nothing, so no container, database or project dependency is involved.
+The Python lint gives a result only if the pinned Ruff ran, every test file was checked, and every finding was understood, within the time limit. Otherwise it fails, with `null` findings. A file Ruff cannot be shown to have checked fails it: a name that is not UTF-8, an unreadable file, a named pipe, a link that does not lead to a file inside the repository, a file Ruff cannot parse, or anything Ruff writes to stderr. So does a finding for a rule that Ruff does not report as enabled for the run. A directory that cannot be read and is not ignored fails it even if Git lists no `.py` file, because a test file may be in it. Ruff reads the files and writes nothing, so no container, database or project dependency is involved. A failure here does not stop the Go checks.
 
 **No mutation testing is run for Python.** The output says so; it never reports a count.
 
@@ -44,7 +44,7 @@ The Python lint gives a result only if the pinned Ruff ran, every changed test f
 
 - Git and Python 3.9+.
 - For Go: Go, and the two Go tools below.
-- For Python test files: Ruff 0.17.8 on `PATH`: `curl -LsSf https://astral.sh/ruff/0.17.8/install.sh | sh`
+- For a repository with Python test files: Ruff 0.17.8 on `PATH`: `curl -LsSf https://astral.sh/ruff/0.17.8/install.sh | sh`
 - Gremlins 0.9.0: `go install github.com/go-gremlins/gremlins/cmd/gremlins@v0.9.0`
 - golangci-lint 2.15.0: `go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0`
 
@@ -72,7 +72,7 @@ quality (changed since main): 1 survived, 1 killed, 0 not covered; usetesting: 0
 | `INCOMPLETE ... not available (tool)` | That tool is missing, broke or ran out of time. **This is not a clean result.** | 1 |
 | `no Go or Python files changed` | Nothing to check. | 0 |
 
-In the JSON report, `status` is `ok` or `failed`, and `checks.go.mutation`, `checks.go.usetesting`, `checks.python.mutation` and `checks.python.ruff` each have their own `status` (`ok`, `not_run` or `failed`). When both languages changed, the summary names each. `notes` lists the gaps. A count with no result is `null`, never `0`. If Git itself runs out of time, `checks` is empty and `status` is `failed`. There is no report if the script could not start, for example outside a Git repository.
+In the JSON report, `status` is `ok` or `failed`, and `checks.go.mutation`, `checks.go.usetesting`, `checks.python.mutation` and `checks.python.ruff` each have their own `status` (`ok`, `not_run` or `failed`). When both languages changed, the summary names each. `notes` lists the gaps. A count with no result is `null`, never `0`. If Git itself runs out of time, `checks` is empty and `status` is `failed`. There is no report if the script could not start, for example outside a Git repository, or if `--full` on Python 3.13 or older meets a tracked file that it cannot look up.
 
 ## Limits
 
@@ -90,6 +90,6 @@ These are about Go, except as said.
 - The run executes the repository's tests in the working tree, so files those tests leave behind stay there. Check `git status` before committing.
 - A `.gremlins.yaml` in the repository still applies. Its excluded files are reported as a gap, and a configured dry run fails. Mutator types it turns off are not reported.
 - Mutation uses at most six workers with one CPU each.
-- Python: only test files are linted, and a change to other `.py` files is not checked at all.
-- Python: 0 findings means none on the changed lines. A change can cause a finding on a line it did not touch, which shows only with `--full`: deleting `match=` from a `pytest.raises`, or editing one `parametrize` value so that a later one duplicates it (`PT014`).
+- Python: only test files are linted. A `unittest` repository gets a `PT009` finding for every `self.assert...` call.
+- Python: an edit that Git does not list, such as one to a file marked `assume-unchanged`, does not start the lint by itself.
 - Python: one test file that cannot be checked fails the whole Python lint, as code that does not compile does for Go. That includes a malformed `# noqa` comment, which Ruff warns about on stderr.
