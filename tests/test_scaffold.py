@@ -39,13 +39,14 @@ class ScaffoldTests(unittest.TestCase):
         content = self.target.read_text()
         self.assertIn('branches: ["trunk"]', content)
         self.assertIn("  pull_request:", content)
+        self.assertIn("    types: [opened, synchronize, reopened, ready_for_review]", content)
         self.assertIn("permissions: {}", content)
         self.assertIn("enable-dependencies: false", content)
         self.assertIn("enable-iac: false", content)
         for job in ("ci", "security"):
             self.assertIn(
                 f"  {job}:\n"
-                f"    uses: stbulmer/platform-pipeline/.github/workflows/{job}.yml@v1\n"
+                f"    uses: Sandtrapio/platform-pipeline/.github/workflows/{job}.yml@v1\n"
                 "    permissions:\n"
                 "      contents: read\n",
                 content,

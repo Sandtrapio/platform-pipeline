@@ -11,9 +11,9 @@ permissions: {}
 
 jobs:
   build-image:
-    uses: stbulmer/platform-pipeline/.github/workflows/build-image.yml@v1
+    uses: Sandtrapio/platform-pipeline/.github/workflows/build-image.yml@v1
     with:
-      image-name: ghcr.io/stbulmer/EXAMPLE_APP
+      image-name: ghcr.io/sandtrapio/EXAMPLE_APP
       context: "."
       dockerfile: Dockerfile
       push: true

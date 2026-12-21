@@ -4,6 +4,7 @@ name: security
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main]
 
@@ -11,7 +12,7 @@ permissions: {}
 
 jobs:
   security:
-    uses: stbulmer/platform-pipeline/.github/workflows/security.yml@v1
+    uses: Sandtrapio/platform-pipeline/.github/workflows/security.yml@v1
     permissions:
       contents: read
     with:

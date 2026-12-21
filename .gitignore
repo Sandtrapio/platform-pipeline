@@ -4,3 +4,4 @@
 dist/
 sbom*.json
 .deploy-artifact/
+__pycache__/

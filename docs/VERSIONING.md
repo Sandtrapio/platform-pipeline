@@ -15,7 +15,7 @@ Example:
 ```yaml
 jobs:
   ci:
-    uses: stbulmer/platform-pipeline/.github/workflows/ci.yml@v1
+    uses: Sandtrapio/platform-pipeline/.github/workflows/ci.yml@v1
 ```
 
 ## How maintainers of this repo version releases
@@ -23,10 +23,11 @@ jobs:
 **Required before any production consumer adoption:** publish at least one `v1.x.y` tag and float `v1`. Until that exists, consumers have no supported pin.
 
 1. Land changes on `main` via PR.
-2. Tag releases:
+2. Before moving `v1`, complete every release gate in the [changelog](../CHANGELOG.md) for the changes being released.
+3. Tag releases:
    - `v1.x.y` for each release
    - Move floating major tag `v1` to the new release commit
-3. Publish release notes describing breaking vs compatible changes.
+4. Publish release notes describing breaking vs compatible changes.
 
 ### Suggested commands (repo admin)
 
@@ -57,18 +58,19 @@ git push origin v1 --force
 - Removing / renaming required inputs
 - Changing default fail behavior in a way that breaks green pipelines unexpectedly without a flag
 - Tightening permissions so previously working secret/token flows fail
+- Changing which events a job runs on by default, such as skipping draft pull requests
 
 ## Stable check names are part of the API
 
 Do not rename these job `name:` values without a major version and consumer migration:
 
-- `ci`: `lint`, `build`, `unit-test`
+- `ci`: `lint`, `build`, `unit-test` (and `changes`, which runs only with `skip-docs-only`; do not require it in a ruleset)
 - `security`: `secrets`, `dependencies`, `iac` (`sast` was removed in v1 because CodeQL cannot run on private repos without GitHub Advanced Security)
 - `release`: `artifact`
 
 ## Private repository access
 
-`platform-pipeline` is private. Callers can use `uses: stbulmer/platform-pipeline/...` only if:
+`platform-pipeline` is private. Callers can use `uses: Sandtrapio/platform-pipeline/...` only if:
 
 1. The calling repository is allowed to access Actions/workflows in this repository, and
 2. The actor/token running the workflow can read this repository.

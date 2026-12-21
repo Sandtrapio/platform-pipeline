@@ -7,7 +7,7 @@ This repository is the central / default remote pipeline configuration for all p
 ```yaml
 jobs:
   ci:
-    uses: stbulmer/platform-pipeline/.github/workflows/ci.yml@v1
+    uses: Sandtrapio/platform-pipeline/.github/workflows/ci.yml@v1
     permissions:
       contents: read
     with:
@@ -43,6 +43,10 @@ Confirm private Actions access and verify a consumer PR run before requiring the
 
 Full contract: [docs/CONSUMER_GUIDE.md](docs/CONSUMER_GUIDE.md).
 
+## Local test quality check
+
+Before committing Go changes, an agent can run `scripts/quality` in the repository it is changing. It lists the mutants the tests do not catch. It is advisory and no workflow runs it. See [docs/QUALITY.md](docs/QUALITY.md).
+
 ## Languages supported (initial)
 
 - **go** (default examples)
@@ -66,6 +70,7 @@ Full contract: [docs/CONSUMER_GUIDE.md](docs/CONSUMER_GUIDE.md).
 | [docs/CONSUMER_GUIDE.md](docs/CONSUMER_GUIDE.md) | How apps call these workflows |
 | [docs/GOVERNANCE.md](docs/GOVERNANCE.md) | CI vs enforcement vs automation |
 | [docs/VERSIONING.md](docs/VERSIONING.md) | `@v1` and release tags |
+| [docs/QUALITY.md](docs/QUALITY.md) | Local test quality check for agents |
 | [docs/MANUAL_CHECKLIST.md](docs/MANUAL_CHECKLIST.md) | Admin checklist |
 | [docs/SUMMARY.md](docs/SUMMARY.md) | Implemented / required / future split |
 
@@ -75,4 +80,4 @@ After changes merge to `main`, publish `v1.x.y` and move floating `v1` as descri
 
 ## Validation in this repository
 
-[Self-validation](.github/workflows/self-validate.yml) runs actionlint, the workflow contract checks, and the scaffold tests. It also calls the reusable CI workflow against a [small Go module](tests/fixtures/go) and runs the reusable secret scan against the whole repository. The relative workflow references exercise the versions from the PR being checked.
+[Self-validation](.github/workflows/self-validate.yml) runs actionlint, the workflow contract checks, and the scaffold, draft gate and documentation-only detection tests. It also calls the reusable CI workflow against a [small Go module](tests/fixtures/go) and runs the reusable secret scan against the whole repository. The relative workflow references exercise the versions from the PR being checked.

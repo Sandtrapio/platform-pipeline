@@ -25,12 +25,12 @@ These settings are **not claimed to exist** until an org/repo admin configures t
 
 ### Repository access (required for private reuse)
 
-On `stbulmer/platform-pipeline` (repo admin):
+On `Sandtrapio/platform-pipeline` (repo admin):
 
 1. **Settings → Actions → General → Access**
 2. Allow access from other repositories owned by the same user/org (or specific repos such as `infrabuilder`).
 
-Without this, consumer `uses: stbulmer/platform-pipeline/...` calls fail.
+Without this, consumer `uses: Sandtrapio/platform-pipeline/...` calls fail.
 
 ### Rulesets on application repos (or org-wide)
 
@@ -50,6 +50,7 @@ Minimum recommended rules for default branch (`main`):
   - `security / dependencies` (if opted in)
   - `security / iac` (where applicable)
   - `release / artifact` (on release workflows / tag pipelines as applicable)
+  - A skipped job satisfies a required check. See [Draft pull requests](CONSUMER_GUIDE.md#draft-pull-requests)
 - Block force pushes
 - Block branch deletion
 

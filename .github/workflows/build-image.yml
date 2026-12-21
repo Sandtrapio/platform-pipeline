@@ -4,9 +4,9 @@
 # Example:
 #   jobs:
 #     build-image:
-#       uses: stbulmer/platform-pipeline/.github/workflows/build-image.yml@v1
+#       uses: Sandtrapio/platform-pipeline/.github/workflows/build-image.yml@v1
 #       with:
-#         image-name: ghcr.io/stbulmer/infrabuilder
+#         image-name: ghcr.io/sandtrapio/infrabuilder
 #       secrets: inherit
 
 name: build-image
@@ -58,6 +58,11 @@ on:
         required: false
         type: string
         default: "ubuntu-latest"
+      run-on-draft:
+        description: "Run on draft pull requests (false = jobs skip until the pull request is marked ready)"
+        required: false
+        type: boolean
+        default: false
     secrets:
       REGISTRY_USERNAME:
         description: "Registry username (defaults to github.actor when unset and registry is ghcr.io)"
@@ -78,6 +83,7 @@ permissions: {}
 jobs:
   build:
     name: build
+    if: inputs.run-on-draft || github.event.pull_request.draft != true
     runs-on: ${{ inputs.runner }}
     permissions:
       contents: read

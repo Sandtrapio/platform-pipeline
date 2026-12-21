@@ -1,0 +1,539 @@
+#!/usr/bin/env python3
+"""Say where the tests would not notice a defect. Run it in the repository to check."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+
+NO_VERDICT_STATUSES = ("TIMED OUT", "RUN TIMED OUT", "NOT VIABLE", "FLAKY")
+# The mutants worth listing: something the tests did not notice, or may not have.
+LISTED_STATUSES = ("LIVED", "NOT COVERED", *NO_VERDICT_STATUSES)
+# A status that is not one of these is a result this script cannot count.
+KNOWN_STATUSES = ("KILLED", "SKIPPED", "ERRORED", "RUNNABLE", *LISTED_STATUSES)
+LINE_DIRECTIVE = re.compile(r"^//line [^\n]*:\d+|/\*line [^\n]*?:\d+\*/", re.MULTILINE)
+TOOLS = {
+    "gremlins": ("0.9.0", "go install github.com/go-gremlins/gremlins/cmd/gremlins@v0.9.0"),
+    "golangci-lint": ("2.15.0", "go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0"),
+}
+
+
+class Deadline:
+    def __init__(self, limit):
+        self.limit = limit
+        self.at = time.monotonic() + limit
+
+
+class NotRun(Exception):
+    """There was nothing for a check to do."""
+
+    def __init__(self, reason, notes=()):
+        super().__init__(reason)
+        self.notes = list(notes)
+
+
+class CheckFailed(Exception):
+    def __init__(self, tool, reason):
+        super().__init__(reason)
+        self.tool = tool
+
+
+def find(tool, cwd, deadline):
+    """Find a tool on PATH, or else where `go install` puts it."""
+    path = shutil.which(tool)
+    if path or not shutil.which("go"):
+        return path
+    gobin, gopath = (run(["go", "env", "GOBIN", "GOPATH"], cwd, deadline).stdout.split("\n") + ["", ""])[:2]
+    directory = gobin or (os.path.join(gopath.split(os.pathsep)[0], "bin") if gopath else "")
+    return shutil.which(tool, path=directory) if directory else None
+
+
+def require(tool, cwd, deadline):
+    """Return the path of a tool at its pinned version."""
+    pinned, install = TOOLS[tool]
+    path = find(tool, cwd, deadline)
+    hint = f"Install it with: {install}"
+    if path is None:
+        raise CheckFailed(tool, f"{tool} is not installed. {hint}")
+    output = run([path, "--version"], cwd, deadline).stdout
+    found = re.search(r"version v?(\d+\.\d+\.\d+)", output)
+    if found is None:
+        # A `go install` build of Gremlins calls itself "dev"; the module record has the version.
+        found = re.search(r"\tmod\t\S+\tv(\d+\.\d+\.\d+)\s", run(["go", "version", "-m", path], cwd, deadline).stdout)
+    version = found.group(1) if found else "of unknown version"
+    if version != pinned:
+        raise CheckFailed(tool, f"{tool} {version} is installed; this check needs {pinned}. {hint}")
+    return path
+
+
+def run(command, cwd, deadline=None):
+    """Run a command in its own process group, so that nothing it starts outlives the limit."""
+    process = subprocess.Popen(
+        command, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, errors="replace", start_new_session=True,
+    )
+    try:
+        timeout = None if deadline is None else max(0, deadline.at - time.monotonic())
+        stdout, stderr = process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        tool = os.path.basename(command[0])
+        raise CheckFailed(tool, f"{tool} ran out of time (limit {deadline.limit:g} seconds)")
+    finally:
+        # Even when the leader has exited, something it started may still be running.
+        stop(process)
+    return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+
+
+def stop(process):
+    # SIGINT first: Gremlins removes its copies of the module when interrupted.
+    for signum in (signal.SIGINT, signal.SIGKILL):
+        try:
+            os.killpg(process.pid, signum)
+        except ProcessLookupError:
+            break
+        try:
+            process.wait(timeout=5 if signum == signal.SIGINT else None)
+            break
+        except subprocess.TimeoutExpired:
+            pass
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def git(repo, deadline, *args):
+    result = run(["git", *args], repo, deadline)
+    if result.returncode != 0:
+        raise ValueError(f"git {args[0]} failed: {result.stderr.strip()}")
+    return result.stdout
+
+
+def default_branch(repo, deadline):
+    head = run(["git", "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"], repo, deadline)
+    candidates = [head.stdout.strip(), "origin/main", "origin/master", "main", "master"]
+    for name in filter(None, candidates):
+        if run(["git", "rev-parse", "--verify", "--quiet", f"{name}^{{commit}}"], repo, deadline).returncode == 0:
+            return name
+    raise ValueError("Cannot find the default branch. Set it with: git remote set-head origin --auto")
+
+
+def is_ignored(name):
+    """Whether the go command ignores this path."""
+    return any(part in ("testdata", "vendor") or part[0] in "._" for part in Path(name).parts[:-1])
+
+
+def read_inside(repo, path):
+    """The content of a file, or None if the path does not lead to a file inside the repository."""
+    resolved = path.resolve()
+    if resolved.is_relative_to(repo.resolve()) and resolved.is_file():
+        return resolved.read_bytes()
+    return None
+
+
+def has_line_directive(content):
+    """Whether Go reports this file's code at other positions than where it is."""
+    return bool(LINE_DIRECTIVE.search(content.decode(errors="replace")))
+
+
+def go_modules(repo, files):
+    """Map each module directory to the files it holds, and list the files that are in none."""
+    modules, outside = {}, []
+    for name in files:
+        module = next((p for p in (repo / name).parents if p.is_relative_to(repo) and (p / "go.mod").is_file()), None)
+        if module is None:
+            # A deleted file leaves nothing to check.
+            if (repo / name).exists():
+                outside.append(name)
+        else:
+            modules.setdefault(module, []).append(name)
+    return dict(sorted(modules.items())), outside
+
+
+def describe(mutant):
+    text = f"{mutant['file']}:{mutant['line']}:{mutant['column']} {mutant['status']} {mutant['type']}"
+    if "mutated" in mutant:
+        text += f": `{mutant['original'].strip()}` -> `{mutant['mutated'].strip()}`"
+    return text
+
+
+def output_tail(result):
+    return "\n".join((result.stdout + result.stderr).strip().splitlines()[-15:])
+
+
+def gremlins(path, module, base, deadline):
+    """Run Gremlins in one module. Return its mutants, with paths from the module, and its exclusions."""
+    diff = [] if base is None else ["--diff", base]
+    with tempfile.TemporaryDirectory() as scratch:
+        output = Path(scratch) / "gremlins.json"
+        # Other agents share the machine: at most six workers, one CPU for each test run.
+        workers = str(min(6, max(1, len(os.sched_getaffinity(0)) // 2)))
+        result = run(
+            [path, "unleash", *diff, "--workers", workers, "--test-cpu", "1", "-o", str(output), "./..."],
+            module, deadline,
+        )
+        if result.returncode == 20:
+            raise CheckFailed("gremlins", f"gremlins walked none of the changed files:\n{output_tail(result)}")
+        # 10 and 11 are thresholds from the repository's own .gremlins.yaml; the results are complete.
+        if result.returncode not in (0, 10, 11):
+            raise CheckFailed("gremlins", f"gremlins exited {result.returncode}:\n{output_tail(result)}")
+        try:
+            return read_gremlins(json.loads(output.read_text()))
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+            raise CheckFailed("gremlins", f"gremlins wrote no readable report ({error!r}):\n{output_tail(result)}")
+
+
+def expect(value, kind):
+    if not isinstance(value, kind):
+        raise ValueError(f"expected {kind.__name__}, got {value!r}")
+    return value
+
+
+def read_gremlins(report):
+    mutants = []
+    for entry in expect(report["files"], list):
+        file = expect(entry["file_name"], str)
+        for mutant in expect(entry["mutations"], list):
+            if mutant["status"] not in KNOWN_STATUSES:
+                raise ValueError(f"unknown mutant status {mutant['status']!r}")
+            for field, kind in (("type", str), ("line", int), ("column", int)):
+                expect(mutant[field], kind)
+            mutants.append({**mutant, "file": file})
+    return mutants, report.get("config", {}).get("unleash.exclude-files") or []
+
+
+def plural(count):
+    return "" if count == 1 else "s"
+
+
+def from_root(repo, module, name):
+    # A //line directive can name a path outside the repository, even an absolute one.
+    return Path(os.path.relpath(module / name, repo)).as_posix()
+
+
+def mutation_check(repo, modules, base, deadline):
+    if base is not None:
+        # There is nothing to mutate in a test file, so a diff of tests alone tests no mutant.
+        modules = {
+            module: files for module, files in modules.items()
+            if any(not name.endswith("_test.go") for name in files)
+        }
+        if not modules:
+            raise NotRun("only test files changed; use --full")
+    mutants, excluded = [], []
+    for module in modules:
+        path = require("gremlins", module, deadline)
+        found, exclusions = gremlins(path, module, base, deadline)
+        excluded += exclusions
+        mutants += [{**mutant, "file": from_root(repo, module, mutant["file"])} for mutant in found]
+    statuses = [mutant["status"] for mutant in mutants]
+    errored = statuses.count("ERRORED")
+    if errored:
+        raise CheckFailed("gremlins", f"gremlins could not run {errored} mutants (ERRORED)")
+    # A dry run, which .gremlins.yaml can ask for, finds mutants and tests none of them.
+    unrun = statuses.count("RUNNABLE")
+    if unrun:
+        raise CheckFailed("gremlins", f"gremlins did not run {unrun} mutant{plural(unrun)} (is dry-run configured?)")
+    notes = [f".gremlins.yaml excludes files from mutation: {', '.join(dict.fromkeys(excluded))}"] if excluded else []
+    if all(status == "SKIPPED" for status in statuses):
+        raise NotRun("no mutants" if base is None else "no mutants on the changed lines", notes)
+    return {
+        "notes": notes,
+        "survived": statuses.count("LIVED"),
+        "killed": statuses.count("KILLED"),
+        "not_covered": statuses.count("NOT COVERED"),
+        "no_verdict": sum(statuses.count(status) for status in NO_VERDICT_STATUSES),
+        "mutants": [m for m in mutants if m["status"] in LISTED_STATUSES],
+    }
+
+
+def golangci_lint(path, module, base, tags, deadline):
+    build = ["--build-tags", tags] if tags else []
+    result = run(
+        [path, "run", "--no-config", "--enable-only", "usetesting",
+         "--output.json.path", "stdout", "--show-stats=false", "--issues-exit-code", "0",
+         "--max-issues-per-linter", "0", "--max-same-issues", "0", "--uniq-by-line=false", "--allow-parallel-runners",
+         *build, "./..."],
+        module, deadline,
+    )
+    try:
+        if result.returncode != 0:
+            raise ValueError
+        issues = expect(json.JSONDecoder().raw_decode(result.stdout.lstrip())[0]["Issues"], list)
+        for issue in issues:
+            expect(issue["FromLinter"], str), expect(issue["Text"], str)
+            for field, kind in (("Filename", str), ("Line", int), ("Column", int)):
+                expect(issue["Pos"][field], kind)
+            # Go can report column 0 for a //line directive, but no position has line 0.
+            if issue["Pos"]["Line"] < 1 or issue["Pos"]["Column"] < 0:
+                raise ValueError(f"impossible position {issue['Pos']}")
+    except (ValueError, KeyError, TypeError):
+        raise CheckFailed(
+            "golangci-lint",
+            f"golangci-lint exited {result.returncode} without readable results:\n{output_tail(result)}",
+        )
+    # golangci-lint reports code it cannot compile as an issue and still exits 0.
+    broken = [issue["Text"] for issue in issues if issue["FromLinter"] == "typecheck"]
+    if broken:
+        raise CheckFailed("golangci-lint", "golangci-lint could not compile the code:\n" + "\n".join(broken))
+    return issues
+
+
+def changed_lines(repo, base, name, deadline):
+    """The numbers of the lines that differ from base, or None if Git does not track the file."""
+    path = f":(literal){name}"
+    if not git(repo, deadline, "ls-files", "--", path):
+        return None
+    diff = git(repo, deadline, "diff", "--unified=0", "--text", "--no-color", "--no-ext-diff", "--no-textconv",
+               "--merge-base", base, "--", path)
+    return {
+        line
+        for start, count in re.findall(r"^@@ \S+ \+(\d+)(?:,(\d+))? @@", diff, re.MULTILINE)
+        for line in range(int(start), int(start) + int(count or 1))
+    }
+
+
+def lint_check(repo, modules, base, tags, deadline):
+    # golangci-lint's own --new-from filter drops findings in files with spaces or non-ASCII names.
+    changed = None if base is None else set(changed_files(repo, base, deadline))
+    findings, notes = [], []
+    for module in modules:
+        path = require("golangci-lint", module, deadline)
+        for issue in golangci_lint(path, module, base, tags, deadline):
+            position = issue["Pos"]
+            file = from_root(repo, module, position["Filename"])
+            content = read_inside(repo, module / position["Filename"])
+            if content is None or position["Line"] > len(content.splitlines()):
+                # Never dropped: without a real line there is no telling whether it was changed.
+                notes.append(
+                    f"golangci-lint reported {position['Filename']}:{position['Line']}, which is not a line of a file in "
+                    f"this repository, so it could not be placed: {issue['Text']}"
+                )
+                continue
+            if changed is not None:
+                if file not in changed:
+                    continue
+                lines = changed_lines(repo, base, file, deadline)
+                if lines is not None and position["Line"] not in lines:
+                    continue
+            findings.append({
+                "file": file,
+                "line": position["Line"], "column": position["Column"], "message": issue["Text"],
+            })
+    return {"findings": findings, "notes": notes}
+
+
+def write_report(path, report):
+    if path:
+        path.write_text(json.dumps(report, indent=2) + "\n")
+
+
+def changed_files(repo, base, deadline):
+    tracked = git(repo, deadline, "diff", "-z", "--name-only", "--merge-base", base)
+    untracked = git(repo, deadline, "ls-files", "-z", "--others", "--exclude-standard")
+    return [name for name in (tracked + untracked).split("\0") if name]
+
+
+def all_files(repo, deadline):
+    listed = git(repo, deadline, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
+    return [name for name in listed.split("\0") if name and (repo / name).is_file()]
+
+
+def attempt(check, tool, fields, *args):
+    # None, not zero, when there is no result to report.
+    empty = dict.fromkeys(fields)
+    try:
+        return {"status": "ok", "tool": tool, **check(*args)}
+    except NotRun as reason:
+        return {"status": "not_run", "tool": tool, "reason": str(reason), "notes": reason.notes, **empty}
+    except CheckFailed as error:
+        return {"status": "failed", "tool": error.tool, "reason": str(error), **empty}
+
+
+def ignored_files(repo, modules, tags, deadline):
+    """The files that build constraints leave out, as `go list` sees them."""
+    ignored = set()
+    for module, files in modules.items():
+        # Name the directories: ./... drops a package in which every file is left out.
+        directories = sorted({f"./{(repo / name).parent.relative_to(module)}" for name in files
+                              if (repo / name).parent.is_dir()})
+        if not directories:
+            continue
+        flags = ["-tags", tags] if tags else []
+        result = run(
+            ["go", "list", "-e", *flags, "-f",
+             '{{range .IgnoredGoFiles}}{{$.Dir}}/{{.}}{{"\\n"}}{{end}}', *directories],
+            module, deadline,
+        )
+        if result.returncode != 0:
+            raise CheckFailed("go", f"go list exited {result.returncode}:\n{output_tail(result)}")
+        ignored.update(Path(line).relative_to(repo).as_posix() for line in result.stdout.splitlines())
+    return sorted(ignored & {name for files in modules.values() for name in files})
+
+
+def build_notes(repo, modules, lint_tags, deadline):
+    """The checked files that a tool never saw."""
+    untagged = ignored_files(repo, modules, None, deadline)
+    unlinted = ignored_files(repo, modules, lint_tags, deadline) if lint_tags else untagged
+    notes = [
+        f"{name} is left out by build constraints, so it was not mutated"
+        for name in untagged if not name.endswith("_test.go")
+    ]
+    notes += [
+        f"{name} is left out by build constraints, so it was not linted; see --lint-tags"
+        for name in unlinted
+    ]
+    return notes
+
+
+def check_go(repo, files, base, lint_tags, deadline):
+    # The tools skip these directories, but Go compiles what it imports from _ and testdata ones.
+    # A file whose own name starts with _ or . is never compiled.
+    skipped = [
+        f"{name} is in a directory that ./... skips, so it was not checked"
+        for name in files
+        if is_ignored(name) and Path(name).name[0] not in "._" and (repo / name).is_file()
+    ]
+    files = [name for name in files if not is_ignored(name)]
+    if not files:
+        return {}, skipped
+    modules, outside = go_modules(repo, files)
+
+    def checked(check, *args):
+        if outside:
+            raise CheckFailed(tool, f"no go.mod above {', '.join(outside)}, so it was not checked")
+        if not modules:
+            raise NotRun("Go files were deleted and no module is left to check")
+        return check(repo, modules, base, *args, deadline)
+
+    checks = {}
+    # The linter takes seconds, so it runs first and a slow mutation run cannot cost its result.
+    for name, check, tool, fields, options in (
+        ("usetesting", lint_check, "golangci-lint", ("findings",), (lint_tags,)),
+        ("mutation", mutation_check, "gremlins", ("survived", "killed", "not_covered", "no_verdict", "mutants"), ()),
+    ):
+        checks[name] = attempt(checked, tool, fields, check, *options)
+    notes = [note for check in checks.values() for note in check.pop("notes", [])]
+    # A failed run already says it is incomplete.
+    if all(check["status"] != "failed" for check in checks.values()):
+        try:
+            notes += build_notes(repo, modules, lint_tags, deadline)
+        except CheckFailed as error:
+            checks["build"] = {"status": "failed", "tool": error.tool, "reason": str(error)}
+    if base is not None:
+        # Both tools match the positions Go reports against Git's changed lines, and can miss.
+        for name in files:
+            content = read_inside(repo, repo / name)
+            if content is None:
+                # A deleted file has nothing to read.
+                if (repo / name).is_file():
+                    notes.append(f"{name} links outside the repository, so it was not checked for //line directives")
+            elif has_line_directive(content):
+                notes.append(f"{name} has a //line directive, so changed lines in it may not have been checked")
+    order = ("mutation", "usetesting", "build")
+    return {name: checks[name] for name in order if name in checks}, skipped + notes
+
+
+# A language is the suffix of its source files and the function that checks them.
+LANGUAGES = {"go": (".go", check_go)}
+
+
+def summarise(status, checks):
+    parts = [] if status == "ok" else ["INCOMPLETE"]
+    for name, check in checks:
+        if check["status"] == "failed":
+            parts.append(f"{name}: not available ({check['tool']})")
+        elif check["status"] == "not_run":
+            parts.append(f"{name}: not run ({check['reason']})")
+        elif name == "mutation":
+            counts = f"{check['survived']} survived, {check['killed']} killed, {check['not_covered']} not covered"
+            if check["no_verdict"]:
+                counts += f", {check['no_verdict']} without a verdict"
+            parts.append(counts)
+        else:
+            count = len(check["findings"])
+            parts.append(f"{name}: {count} finding{plural(count)}")
+    return "; ".join(parts)
+
+
+def check_repository(args):
+    deadline = Deadline(args.timeout)
+    repo = Path(git(Path.cwd(), deadline, "rev-parse", "--show-toplevel").strip())
+    if args.full:
+        base, scope, files = None, "whole repository", all_files(repo, deadline)
+    else:
+        name = default_branch(repo, deadline)
+        base = git(repo, deadline, "merge-base", name, "HEAD").strip()
+        scope, files = f"changed since {name}", changed_files(repo, base, deadline)
+
+    checks, notes = {}, []
+    for language, (suffix, check) in LANGUAGES.items():
+        sources = [name for name in files if name.endswith(suffix)]
+        if sources:
+            results, more = check(repo, sources, base, args.lint_tags, deadline)
+            if results:
+                checks[language] = results
+            notes += more
+
+    results = [item for language in checks.values() for item in language.items()]
+    status = "failed" if any(check["status"] == "failed" for _, check in results) else "ok"
+    for _, check in results:
+        for mutant in check.get("mutants") or []:
+            print(describe(mutant))
+        for finding in check.get("findings") or []:
+            print(f"{finding['file']}:{finding['line']}:{finding['column']} usetesting: {finding['message']}")
+    for reason in dict.fromkeys(check["reason"] for _, check in results if check["status"] == "failed"):
+        print(reason)
+    for note in notes:
+        print(note)
+    kind = "checkable Go files" if notes else "Go files"
+    nothing = f"no {kind}" if args.full else f"no {kind} changed"
+    summary = summarise(status, results) if results else nothing
+    if notes:
+        summary += f"; {len(notes)} gap{plural(len(notes))} in what was checked, see above"
+    print(f"quality ({scope}): {summary}")
+    write_report(args.json, {"status": status, "scope": scope, "summary": summary, "notes": notes, "checks": checks})
+    return 1 if status == "failed" else 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--full", action="store_true", help="check the whole repository, not only the changes")
+    parser.add_argument(
+        "--lint-tags",
+        help="comma-separated Go build tags for the linter only; mutation never runs tagged tests",
+    )
+    parser.add_argument("--json", type=Path, help="also write the result to this file")
+    parser.add_argument("--timeout", type=float, default=300, help="time limit in seconds (default: 300)")
+    args = parser.parse_args()
+    # A background job starts with SIGINT ignored, and its tools would inherit that and sit out the
+    # time limit's interrupt. A handler of our own gives them the default again.
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    # A killed or interrupted run must take its tools with it.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    try:
+        if args.json:
+            # An earlier run's report must not pass for this one's.
+            args.json.unlink(missing_ok=True)
+        return check_repository(args)
+    except CheckFailed as error:
+        # Discovery did not finish, so nothing is known about the repository.
+        summary = f"INCOMPLETE; not available ({error.tool})"
+        print(f"{error}\nquality: {summary}")
+        write_report(args.json, {"status": "failed", "summary": summary, "notes": [], "checks": {}})
+        return 1
+    except (OSError, ValueError) as error:
+        print(f"quality: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

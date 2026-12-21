@@ -11,7 +11,7 @@
 # Example:
 #   jobs:
 #     security:
-#       uses: stbulmer/platform-pipeline/.github/workflows/security.yml@v1
+#       uses: Sandtrapio/platform-pipeline/.github/workflows/security.yml@v1
 #       secrets: inherit
 
 name: security
@@ -69,13 +69,18 @@ on:
         required: false
         type: string
         default: "ubuntu-latest"
+      run-on-draft:
+        description: "Run on draft pull requests (false = jobs skip until the pull request is marked ready)"
+        required: false
+        type: boolean
+        default: false
 
 permissions: {}
 
 jobs:
   secrets:
     name: secrets
-    if: inputs.enable-secrets
+    if: inputs.enable-secrets && (inputs.run-on-draft || github.event.pull_request.draft != true)
     runs-on: ${{ inputs.runner }}
     permissions:
       contents: read
@@ -94,7 +99,7 @@ jobs:
 
   dependencies:
     name: dependencies
-    if: inputs.enable-dependencies
+    if: inputs.enable-dependencies && (inputs.run-on-draft || github.event.pull_request.draft != true)
     runs-on: ${{ inputs.runner }}
     permissions:
       contents: read
@@ -119,7 +124,7 @@ jobs:
 
   iac:
     name: iac
-    if: inputs.enable-iac
+    if: inputs.enable-iac && (inputs.run-on-draft || github.event.pull_request.draft != true)
     runs-on: ${{ inputs.runner }}
     permissions:
       contents: read
