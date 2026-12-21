@@ -434,6 +434,11 @@ def build_notes(repo, modules, lint_tags, deadline):
 
 
 def check_go(repo, files, base, lint_tags, deadline, unlisted):
+    # Of the whole repository, only what is there to read: not a link to a directory or one that cannot be looked up.
+    if base is None:
+        files = [name for name in files if os.path.lexists(repo / name) and not os.path.isdir(repo / name)]
+    if not files:
+        return {}, []
     # The tools skip these directories, but Go compiles what it imports from _ and testdata ones.
     # A file whose own name starts with _ or . is never compiled.
     skipped = [

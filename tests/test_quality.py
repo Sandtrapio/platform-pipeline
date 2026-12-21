@@ -813,6 +813,14 @@ class PythonTests(Harness):
             with self.subTest(args=args):
                 self.quality(*args)
 
+    def test_link_to_a_directory_is_not_go_source(self):
+        self.write("tests/test_ok.py", "a = 1\n")
+        os.symlink("tests", self.repo / "alias.go")
+
+        result = self.quality("--full")
+
+        self.assertEqual(list(result.report["checks"]), ["python"])
+
     def assert_no_mutation_claim(self, result):
         mutation = result.report["checks"]["python"]["mutation"]
         self.assertEqual(mutation["status"], "not_run")
