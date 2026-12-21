@@ -2,6 +2,7 @@
 """Say where the tests would not notice a defect. Run it in the repository to check."""
 
 import argparse
+import codecs
 import json
 import os
 from pathlib import Path
@@ -479,6 +480,23 @@ def read_test_file(repo, name):
     return content
 
 
+def line_widths(content):
+    """The number of characters in each line, as Ruff counts lines and columns."""
+    return [len(line.decode(errors="replace")) for line in content.removeprefix(codecs.BOM_UTF8).splitlines()]
+
+
+def read_position(entry, field, widths):
+    """The row and column of one end of a finding, which has to be a place in the file."""
+    row, column = entry[field]["row"], entry[field]["column"]
+    # type, not isinstance: true is an int to Python.
+    if type(row) is not int or type(column) is not int:
+        raise ValueError
+    # One past the last character is where a finding on the whole line ends.
+    if not (1 <= row <= len(widths) and 1 <= column <= widths[row - 1] + 1):
+        raise ValueError
+    return row, column
+
+
 def ruff_check(repo, tests, base, deadline):
     """Lint the test files. There is a result only if each one is shown to have been checked."""
     if not tests:
@@ -500,26 +518,26 @@ def ruff_check(repo, tests, base, deadline):
          "--output-format", "json", "--exit-zero", "--", *(f"./{name}" for name in tests)],
         repo, deadline,
     )
+    widths = {name: line_widths(content) for name, content in contents.items()}
     entries = []
     try:
         if result.returncode != 0:
             raise ValueError
         for entry in expect(json.loads(result.stdout), list):
             file = from_root(repo, repo, expect(entry["filename"], str))
-            code, message = entry["code"], expect(entry["message"], str)
-            line, column = (expect(entry["location"][field], int) for field in ("row", "column"))
-            end, end_column = (expect(entry["end_location"][field], int) for field in ("row", "column"))
+            code, message = expect(entry["code"], str), expect(entry["message"], str)
             # Ruff reports a file it cannot read or parse as a finding, and checks none of its rules.
-            if not str(code).startswith("PT"):
+            if not code.startswith("PT"):
                 raise CheckFailed("ruff", f"ruff could not check {file}: {message}")
-            if file not in tests:
+            if file not in widths or not re.fullmatch(r"PT\d{3}", code):
                 raise ValueError
-            # A span that is not in the file says nothing about which lines the finding is on.
-            last = len((repo / file).read_bytes().splitlines())
-            if not (1 <= line <= end <= last and min(column, end_column) >= 1 and (line, column) <= (end, end_column)):
+            line, column = read_position(entry, "location", widths[file])
+            end = read_position(entry, "end_location", widths[file])
+            if (line, column) > end:
                 raise ValueError
-            entries.append((end, {"file": file, "line": line, "column": column, "message": f"{code} {message}"}))
-    except (ValueError, KeyError, TypeError):
+            entries.append((end[0], {"file": file, "line": line, "column": column, "message": f"{code} {message}"}))
+    # RecursionError: JSON nested too deeply to read.
+    except (ValueError, KeyError, TypeError, RecursionError):
         raise CheckFailed("ruff", f"ruff exited {result.returncode} without readable results:\n{output_tail(result)}")
     # Ruff exits 0 after skipping a file it cannot read, and only this says so.
     if result.stderr.strip():

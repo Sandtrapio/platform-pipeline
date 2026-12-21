@@ -762,6 +762,29 @@ class PythonTests(Harness):
             (self.repo / "tests/test_bad.py").unlink()
         self.assertEqual(self.calls("ruff"), [])
 
+    def test_diagnostic_on_an_unchanged_line_that_cannot_be_understood_is_not_a_clean_result(self):
+        self.write("tests/test_age.py", "a = 1\nb = 2\n")
+        self.commit()
+        self.git("branch", "--quiet", "--force", "main", "HEAD")
+        self.write("tests/test_age.py", "a = 1\nb = 3\n")
+        good = ruff_finding(str(self.repo.resolve() / "tests/test_age.py"), 1)
+        at = lambda row, column: {"row": row, "column": column}
+        broken = {
+            "column past the line": {"location": at(1, 10**12), "end_location": at(1, 10**12 + 1)},
+            "end column past the line": {"end_location": at(1, 7)},
+            "row that is not a number": {"location": at(True, 1), "end_location": at(True, 2)},
+            "column that is not a number": {"location": at(1, True)},
+            "unknown rule": {"code": "PTgarbage"},
+            "rule that is not text": {"code": None},
+        }
+        for case, change in broken.items():
+            with self.subTest(case=case):
+                self.ruff({**good, **change})
+
+                result = self.quality(status=1)
+
+                self.assertIsNone(result.report["checks"]["python"]["ruff"]["findings"])
+
     def assert_no_mutation_claim(self, result):
         mutation = result.report["checks"]["python"]["mutation"]
         self.assertEqual(mutation["status"], "not_run")
