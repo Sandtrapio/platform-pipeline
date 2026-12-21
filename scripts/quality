@@ -464,12 +464,6 @@ def is_python_test(name):
             or any(part in ("test", "tests") for part in path.parts[:-1]))
 
 
-def lines_match_git(path):
-    """Whether Ruff's line numbers in this file are also Git's."""
-    # Git shows a link as the one line naming its target, and does not end a line at a lone carriage return.
-    return not path.is_symlink() and b"\r" not in path.read_bytes().replace(b"\r\n", b"")
-
-
 def read_test_file(repo, name):
     """The content of a test file, for one that Ruff can be shown to check."""
     # Ruff writes names as UTF-8, so it would report a name that is not under one that another file can have.
@@ -536,43 +530,6 @@ def test_files(repo, deadline):
     return sorted(tests)
 
 
-def differing(repo, base, names, deadline):
-    """The names whose file is not shown to be the same as in base."""
-    committed = {}
-    for record in exact_records(repo, deadline, "ls-tree", "-r", "-z", "--full-tree", base):
-        meta, name = record.split("\t", 1)
-        committed[name] = meta.split()[0::2]
-    changed, readable = [], []
-    for name in names:
-        mode, blob = committed.get(name, (None, None))
-        path = repo / name
-        try:
-            if mode == "120000" and path.is_symlink():
-                target = run(["git", "cat-file", "blob", blob], repo, deadline, text=False).stdout
-                if os.fsencode(os.readlink(path)) != target:
-                    changed.append(name)
-            elif mode in ("100644", "100755") and not path.is_symlink():
-                # A file that cannot be read is not shown to be the same, so the lint gets it and says so.
-                # So does a pipe or a device, which is not opened: reading one could wait for ever.
-                if not path.is_file():
-                    changed.append(name)
-                    continue
-                path.read_bytes()
-                readable.append((name, blob))
-            else:
-                changed.append(name)
-        except OSError:
-            changed.append(name)
-    for start in range(0, len(readable), 500):
-        batch = readable[start:start + 500]
-        paths = [name for name, _ in batch]
-        # As on disk, and as a commit would convert it: a file committed with CRLF is the same only as on disk.
-        as_is = git(repo, deadline, "hash-object", "--no-filters", "--", *paths).split()
-        converted = git(repo, deadline, "hash-object", "--", *paths).split()
-        changed += [name for (name, blob), *found in zip(batch, as_is, converted) if blob not in found]
-    return sorted(changed)
-
-
 def enabled_rules(command, file, repo, deadline):
     """The codes of the rules this Ruff says are enabled for this run."""
     result = run([*command, "--show-settings", "--", file], repo, deadline)
@@ -583,13 +540,14 @@ def enabled_rules(command, file, repo, deadline):
     return rules
 
 
-def ruff_check(repo, base, deadline):
-    """Lint the test files. There is a result only if each one is shown to have been checked."""
+def ruff_check(repo, wanted, deadline):
+    """Lint every test file. There is a result only if each one is shown to have been checked."""
+    # Walked even when not wanted: Git lists nothing in a directory it cannot open, and the walk fails there.
     tests = test_files(repo, deadline)
-    if base is not None:
-        tests = differing(repo, base, tests, deadline)
+    if not wanted:
+        raise NotRun("no Python files changed")
     if not tests:
-        raise NotRun("no test files" if base is None else "no test files changed")
+        raise NotRun("no test files")
     contents, unchecked = {}, []
     for name in tests:
         try:
@@ -607,7 +565,7 @@ def ruff_check(repo, base, deadline):
     rules = enabled_rules(command, files[0], repo, deadline)
     result = run([*command, "--output-format", "json", "--exit-zero", "--", *files], repo, deadline)
     widths = {name: line_widths(content) for name, content in contents.items()}
-    entries = []
+    findings = []
     try:
         if result.returncode != 0:
             raise ValueError
@@ -624,7 +582,7 @@ def ruff_check(repo, base, deadline):
             end = read_position(entry, "end_location", widths[file])
             if (line, column) > end:
                 raise ValueError
-            entries.append((end[0], {"file": file, "line": line, "column": column, "message": f"{code} {message}"}))
+            findings.append({"file": file, "line": line, "column": column, "message": f"{code} {message}"})
     # RecursionError: JSON nested too deeply to read.
     except (ValueError, KeyError, TypeError, RecursionError):
         raise CheckFailed("ruff", f"ruff exited {result.returncode} without readable results:\n{output_tail(result)}")
@@ -632,31 +590,17 @@ def ruff_check(repo, base, deadline):
     if result.stderr.strip():
         warnings = "\n".join(result.stderr.strip().splitlines()[-15:])
         raise CheckFailed("ruff", f"ruff warned, so it may not have checked everything:\n{warnings}")
-    if base is None:
-        deadline.check("ruff")
-        return {"findings": [finding for _, finding in entries]}
-    def lines_changed(file):
-        # Git can show no difference in a file that has one, as when told to assume it is unchanged.
-        if lines_match_git(repo / file) and git(repo, deadline, "diff", "--name-only", "--merge-base", base,
-                                                 "--", f":(literal){file}"):
-            return changed_lines(repo, base, file, deadline)
-        return None
-
-    # None, also for an untracked file or one Git numbers differently, lists every finding in it.
-    changed = {file: lines_changed(file) for file in {finding["file"] for _, finding in entries}}
-    # A rule can point at the first line of a block when the change is further down in it.
-    findings = []
-    for end, finding in entries:
-        deadline.check("ruff")
-        if changed[finding["file"]] is None or any(finding["line"] <= n <= end for n in changed[finding["file"]]):
-            findings.append(finding)
     deadline.check("ruff")
     return {"findings": findings}
 
 
 def check_python(repo, files, base, lint_tags, deadline):
     fields = ("survived", "killed", "not_covered", "no_verdict", "mutants")
-    lint = attempt(ruff_check, "ruff", ("findings",), repo, base, deadline)
+    try:
+        lint = attempt(ruff_check, "ruff", ("findings",), repo, base is None or bool(files), deadline)
+    # Whatever else goes wrong here costs this result only: the Go checks still have to run.
+    except Exception as error:
+        lint = {"status": "failed", "tool": "ruff", "reason": f"the Python lint failed: {error}", "findings": None}
     # The lint finds its own test files; files says only whether any Python changed.
     if lint["status"] == "not_run" and not files:
         return {}, []
@@ -714,7 +658,11 @@ def check_repository(args):
         sources = [name for name in files if name.endswith(suffix)]
         # Python looks for its test files itself, whatever Git lists.
         if sources or language == "python":
+            started = time.monotonic()
             results, more = check(repo, sources, base, args.lint_tags, deadline)
+            # Go keeps the whole time limit, whatever the Python lint used.
+            if language == "python":
+                deadline.at += time.monotonic() - started
             if results:
                 checks[language] = results
             notes += more
