@@ -821,6 +821,19 @@ class PythonTests(Harness):
 
         self.assertEqual(list(result.report["checks"]), ["python"])
 
+    def test_directory_that_replaces_a_deleted_test_file_is_not_a_test_file(self):
+        self.write("test_api.py", "a = 1\n")
+        self.commit()
+        self.git("branch", "--quiet", "--force", "main", "HEAD")
+        (self.repo / "test_api.py").unlink()
+        self.write("test_api.py/test_ok.py", "a = 1\n")
+        for args in ((), ("--full",)):
+            with self.subTest(args=args):
+                self.quality(*args)
+
+                args_given = self.calls("ruff")[-1]["args"]
+                self.assertEqual(args_given[args_given.index("--") + 1:], ["./test_api.py/test_ok.py"])
+
     def assert_no_mutation_claim(self, result):
         mutation = result.report["checks"]["python"]["mutation"]
         self.assertEqual(mutation["status"], "not_run")
