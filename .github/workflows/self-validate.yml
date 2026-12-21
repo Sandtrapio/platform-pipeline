@@ -6,7 +6,7 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
+    branches: [main, tmp/sb-407-probe-base]
     types: [opened, synchronize, reopened, ready_for_review]
 
 permissions:
@@ -134,6 +134,8 @@ jobs:
       language: go
       working-directory: tests/fixtures/go
       skip-docs-only: true
+      run-only-patterns: |
+        tests/fixtures/go/**
 
   node-ci:
     uses: ./.github/workflows/ci.yml
