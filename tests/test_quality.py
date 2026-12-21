@@ -737,16 +737,30 @@ class PythonTests(Harness):
 
                 self.assertIsNone(result.report["checks"]["python"]["ruff"]["findings"])
 
-    def test_changed_test_path_that_is_not_a_readable_file_is_a_named_gap(self):
-        (self.repo / "tests").mkdir()
-        os.symlink("nowhere.py", self.repo / "tests/test_broken_link.py")
-        for args in ((), ("--full",)):
-            with self.subTest(args=args):
-                result = self.quality(*args)
+    def test_one_unchecked_test_file_leaves_no_result_for_the_others(self):
+        outside = self.scratch / "outside.py"
+        outside.write_text("x = 1\n")
+        (self.scratch / "elsewhere").mkdir()
+        unchecked = {
+            "broken link": lambda path: os.symlink("nowhere.py", path),
+            "link out of the repository": lambda path: os.symlink(outside, path),
+            "link to a directory": lambda path: os.symlink(self.scratch / "elsewhere", path),
+            "link to itself": lambda path: os.symlink(path.name, path),
+        }
+        if os.geteuid() != 0:
+            unchecked["unreadable"] = lambda path: (path.write_text("x = 1\n"), path.chmod(0))
+        self.write("tests/test_ok.py", "a = 1\n")
+        for case, make in unchecked.items():
+            make(self.repo / "tests/test_bad.py")
+            for args in ((), ("--full",)):
+                with self.subTest(case=case, args=args):
+                    result = self.quality(*args, status=1)
 
-                self.assertIn("tests/test_broken_link.py", result.stdout)
-                self.assertIn("1 gap", result.stdout.splitlines()[-1])
-                self.assertIn("no test files could be linted", result.stdout)
+                    lint = result.report["checks"]["python"]["ruff"]
+                    self.assertEqual((lint["status"], lint["findings"]), ("failed", None))
+                    self.assertIn("tests/test_bad.py", lint["reason"])
+            (self.repo / "tests/test_bad.py").unlink()
+        self.assertEqual(self.calls("ruff"), [])
 
     def assert_no_mutation_claim(self, result):
         mutation = result.report["checks"]["python"]["mutation"]
@@ -887,18 +901,6 @@ class PythonTests(Harness):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("git diff failed: broken", result.stderr)
         self.assertNotIn("0 findings", result.stdout)
-
-    def test_test_file_linking_outside_the_repository_is_a_gap_and_is_not_opened(self):
-        outside = self.scratch / "outside.py"
-        outside.write_text("x = 1\n")
-        (self.repo / "tests").mkdir()
-        os.symlink(outside, self.repo / "tests/test_link.py")
-
-        result = self.quality()
-
-        self.assertIn("tests/test_link.py does not lead to a file inside the repository", result.stdout)
-        self.assertEqual(self.calls("ruff"), [])
-        self.assertIn("1 gap", result.stdout.splitlines()[-1])
 
     def test_deleting_python_files_is_reported_as_nothing_to_run(self):
         self.write("tests/test_old.py", "")

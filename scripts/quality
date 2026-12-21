@@ -349,8 +349,11 @@ def changed_files(repo, base, deadline):
 
 def all_files(repo, deadline):
     listed = git(repo, deadline, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
-    # lexists keeps a link that leads nowhere, so that a check can say it did not read it.
-    return [name for name in listed.split("\0") if name and os.path.lexists(repo / name) and not (repo / name).is_dir()]
+    # Links stay, wherever they lead, so that a check can say it did not read one. Submodules do not.
+    return [
+        name for name in listed.split("\0")
+        if name and os.path.lexists(repo / name) and ((repo / name).is_symlink() or not (repo / name).is_dir())
+    ]
 
 
 def attempt(check, tool, fields, *args):
@@ -465,16 +468,31 @@ def lines_match_git(path):
     return not path.is_symlink() and b"\r" not in path.read_bytes().replace(b"\r\n", b"")
 
 
-def ruff_check(repo, tests, unread, base, deadline):
-    if not tests:
-        if unread:
-            raise NotRun("no test files could be linted")
-        raise NotRun("no test files" if base is None else "no test files changed")
-    path = require("ruff", repo, deadline)
+def read_test_file(repo, name):
+    """The content of a test file, for one that Ruff can be shown to check."""
     # Ruff writes names as UTF-8, so it would report a name that is not under one that another file can have.
-    unnamed = [name for name in tests if name.encode(errors="replace") != name.encode(errors="surrogateescape")]
-    if unnamed:
-        raise CheckFailed("ruff", f"ruff cannot check a file whose name is not UTF-8: {', '.join(map(printable, unnamed))}")
+    if name != printable(name):
+        raise ValueError("its name is not UTF-8")
+    content = read_inside(repo, repo / name)
+    if content is None:
+        raise ValueError("it does not lead to a file inside the repository")
+    return content
+
+
+def ruff_check(repo, tests, base, deadline):
+    """Lint the test files. There is a result only if each one is shown to have been checked."""
+    if not tests:
+        raise NotRun("no test files" if base is None else "no test files changed")
+    contents, unchecked = {}, []
+    for name in tests:
+        try:
+            contents[name] = read_test_file(repo, name)
+        # Python 3.9 to 3.12 raise RuntimeError for a link that leads to itself.
+        except (OSError, RuntimeError, ValueError) as error:
+            unchecked.append(f"ruff cannot check {printable(name)}: {error}")
+    if unchecked:
+        raise CheckFailed("ruff", "\n".join(unchecked))
+    path = require("ruff", repo, deadline)
     # --isolated: as with golangci-lint, the repository's own settings do not change what is checked.
     result = run(
         [path, "check", "--isolated", "--no-cache", "--select", "PT", "--ignore", "PT018",
@@ -522,21 +540,14 @@ def ruff_check(repo, tests, unread, base, deadline):
 
 
 def check_python(repo, files, base, lint_tags, deadline):
-    tests, notes = [], []
-    for name in files:
-        # A deleted file leaves nothing to check.
-        if not is_python_test(name) or not os.path.lexists(repo / name):
-            continue
-        if read_inside(repo, repo / name) is None:
-            notes.append(f"{name} does not lead to a file inside the repository, so it was not linted")
-        else:
-            tests.append(name)
+    # A deleted file leaves nothing to check. A merge conflict lists a file more than once.
+    tests = [name for name in dict.fromkeys(files) if is_python_test(name) and os.path.lexists(repo / name)]
     fields = ("survived", "killed", "not_covered", "no_verdict", "mutants")
     return {
         # Said outright, with no counts: nothing was mutated, which is not the same as nothing surviving.
         "mutation": {"status": "not_run", "reason": "not done for Python", **dict.fromkeys(fields)},
-        "ruff": attempt(ruff_check, "ruff", ("findings",), repo, tests, notes, base, deadline),
-    }, notes
+        "ruff": attempt(ruff_check, "ruff", ("findings",), repo, tests, base, deadline),
+    }, []
 
 
 # A language is the suffix of its source files and the function that checks them. Python is first
