@@ -134,6 +134,7 @@ jobs:
       language: go
       working-directory: tests/fixtures/go
       skip-docs-only: true
+      single-job: true
 
   node-ci:
     uses: ./.github/workflows/ci.yml
@@ -142,6 +143,7 @@ jobs:
     with:
       language: node
       working-directory: tests/fixtures/node
+      single-job: true
 
   security:
     uses: ./.github/workflows/security.yml
