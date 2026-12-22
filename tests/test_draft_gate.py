@@ -182,7 +182,7 @@ class SharedWorkflowTests(unittest.TestCase):
     def test_every_job_skips_drafts_unless_the_caller_opts_in(self):
         for workflow, expected_jobs in SHARED_JOBS.items():
             found = jobs(workflow_lines(workflow))
-            detector = {"changes"} if workflow == "ci" else set()
+            detector = {"changes", "check"} if workflow == "ci" else set()
             self.assertEqual(set(found), set(expected_jobs) | detector, workflow)
             for job, enable_input in expected_jobs.items():
                 self.assertEqual(found[job].get("name"), job)
@@ -332,7 +332,7 @@ class ExampleCallerTests(unittest.TestCase):
         self.assertEqual(
             set(triggered),
             {"ci.yml", "security.yml", "pipeline.infrabuilder.yml",
-             "guide snippet 0", "guide snippet 2"},
+             "guide snippet 0", "guide snippet 3"},
         )
         for name, lines in triggered.items():
             with self.subTest(caller=name):

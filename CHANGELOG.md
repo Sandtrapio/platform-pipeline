@@ -9,6 +9,7 @@
 - `ci.yml`: new `skip-docs-only` input (default `false`) skips `lint`, `build` and `unit-test` when every changed file is documentation, and `docs-patterns` (default `**/*.md`) says what documentation is. Paths under `.github/` never count. It covers pull requests; `skip-docs-only-on-push` (default `false`) adds default-branch pushes, which can hide an earlier failed push. A new `ci / changes` job does the detection; it shows as skipped for callers that do not opt in. See [Documentation-only changes](docs/CONSUMER_GUIDE.md#documentation-only-changes).
   - Existing callers need no change. Opt in only after your pin declares the input.
   - Like the draft skip below, it is in `v2` and not in `v1`.
+- `ci.yml`: new `single-job` input (default `false`) runs the documentation-only check, lint, build and unit tests as steps of one job named `check`, so a call bills one job instead of up to four. Existing callers need no change; the default keeps today's jobs and check names. Not in `v1`. `self-validate.yml` uses it for both its `ci.yml` calls, which cuts a pull request run from nine billed minutes to four in the measured run. A new push to a pull request also cancels the superseded `self-validate` run. See [One job per call](docs/CONSUMER_GUIDE.md#one-job-per-call-fewer-billed-minutes).
 
 ### Changed (defaults)
 

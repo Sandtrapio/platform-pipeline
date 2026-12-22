@@ -12,6 +12,12 @@ on:
 permissions:
   contents: read
 
+# A new push to a pull request cancels the run it supersedes, which would
+# otherwise bill its remaining jobs. Pushes to main are never cancelled.
+concurrency:
+  group: self-validate-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   lint-workflows:
     name: lint-workflows
@@ -134,6 +140,7 @@ jobs:
       language: go
       working-directory: tests/fixtures/go
       skip-docs-only: true
+      single-job: true
 
   node-ci:
     uses: ./.github/workflows/ci.yml
@@ -142,6 +149,7 @@ jobs:
     with:
       language: node
       working-directory: tests/fixtures/node
+      single-job: true
 
   security:
     uses: ./.github/workflows/security.yml

@@ -154,6 +154,29 @@ Additions, deletions and both paths of a rename count. CI also runs when the cha
 
 `security.yml` is unaffected, so the secret scan runs on documentation changes. `build-image.yml`, `release.yml`, `deploy.yml` and the conditions of your caller jobs are unchanged: a documentation push that builds or deploys today still does, and by default it runs CI first. The `changes` job runs on `ubuntu-latest` and does not use the `runner` input. On a draft it skips like the other jobs.
 
+## One job per call (fewer billed minutes)
+
+GitHub bills every job separately and rounds each up to a whole minute. `ci.yml` normally runs `changes` (only with `skip-docs-only`), `lint`, `build` and `unit-test` as separate jobs, so a call of about 75 seconds of work bills four to six minutes. Set `single-job: true` to run the same detection, lint, build and test commands as steps of one job named `check`:
+
+```yaml
+jobs:
+  ci:
+    uses: Sandtrapio/platform-pipeline/.github/workflows/ci.yml@v2
+    permissions:
+      contents: read
+    with:
+      language: go
+      single-job: true
+      skip-docs-only: true   # optional; detection is the first step, not a billed job
+```
+
+- Check that your pinned release declares `single-job` before you pass it: an older revision, including `v1`, rejects the workflow because the input is unknown.
+- The check is named after your caller job: with a caller job `ci` it is `ci / check`, with a caller job `web` it is `web / check`. `ci / lint`, `ci / build`, `ci / unit-test` and `ci / changes` then show as skipped, which is not billed. A ruleset that requires the three old names is satisfied by the skip, so require `<caller job> / check` instead.
+- Lint and build keep going after a failure, so one run reports all three results as the separate jobs would. The final `Report` step fails the job if any of them failed, or if the documentation-only detection itself failed; a failed detection never skips anything, so the commands still run.
+- Setup, checkout and installation happen once. The job bills the sum of its steps rounded up once, not each step.
+- You lose separate check names and parallel wall time: the job takes about the sum of the three, not the longest.
+- It is off by default and a `v2` input; `v1` rejects it. `enable-*`, `*-command`, `run-on-draft` and `docs-patterns` work as before. Each stage installs only what its separate job installed, and a call with every stage disabled sets up and installs nothing. The job does not persist checkout credentials differently from the separate jobs: the default applies.
+
 ## Full example with image build, release, and deploy
 
 ```yaml
@@ -255,6 +278,7 @@ jobs:
 | `skip-docs-only` | no | `false` | Skip the three jobs on documentation-only changes; see [Documentation-only changes](#documentation-only-changes) |
 | `skip-docs-only-on-push` | no | `false` | Also skip on default-branch pushes; see [Documentation-only pushes](#documentation-only-pushes) |
 | `docs-patterns` | no | `**/*.md` | Documentation globs, one per line |
+| `single-job` | no | `false` | Run lint, build, tests and the documentation check as one job named `check`; see [One job per call](#one-job-per-call-fewer-billed-minutes) |
 
 Secrets: none.
 
