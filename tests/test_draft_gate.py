@@ -332,7 +332,7 @@ class ExampleCallerTests(unittest.TestCase):
         self.assertEqual(
             set(triggered),
             {"ci.yml", "security.yml", "pipeline.infrabuilder.yml",
-             "guide snippet 0", "guide snippet 2"},
+             "guide snippet 0", "guide snippet 3"},
         )
         for name, lines in triggered.items():
             with self.subTest(caller=name):
