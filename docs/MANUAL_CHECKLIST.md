@@ -6,7 +6,7 @@ Use this after merging the Layer-2 workflows. Items are **not** automatically tr
 
 - [ ] Confirm default branch is `main`
 - [ ] Configure Actions access so consumer repos (e.g. infrabuilder) can call workflows in this private repo
-- [ ] Protect `main` with a ruleset (PR required, no force-push)
+- [ ] Protect `main` with a ruleset (PR required, no force-push, require `self-validate` checks, require branches to be up to date before merging — `self-validate.yml` only triggers on `pull_request`, so this is what keeps a merged tree validated)
 - [ ] **Blocking for consumers:** create initial release tag `v1.0.0` and floating major tag `v1` (see [VERSIONING.md](VERSIONING.md)) so apps can pin `@v1` — do not ask consumers to pin `@main`
 - [ ] Restrict who can push tags / create releases
 - [ ] Enable secret scanning + push protection on this repo

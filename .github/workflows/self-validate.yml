@@ -3,8 +3,6 @@
 name: self-validate
 
 on:
-  push:
-    branches: [main]
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened, ready_for_review]
@@ -12,11 +10,14 @@ on:
 permissions:
   contents: read
 
-# A new push to a pull request cancels the run it supersedes, which would
-# otherwise bill its remaining jobs. Pushes to main are never cancelled.
+# Required status checks plus "require branches to be up to date before
+# merging" mean the merged tree already passed this exact validation on the
+# PR, so there is no push-to-main trigger here — it would just re-bill the
+# same jobs for the same tree. A new push to a pull request cancels the run
+# it supersedes, which would otherwise bill its remaining jobs.
 concurrency:
-  group: self-validate-${{ github.event.pull_request.number || github.sha }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: self-validate-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
 
 jobs:
   lint-workflows:
