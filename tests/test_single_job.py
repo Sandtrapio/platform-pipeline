@@ -213,15 +213,88 @@ class SingleJobTests(unittest.TestCase):
                                       "BUILD_DEFAULT": "true", "TEST": "false"}, packaging=False)
         self.assertNotIn("pip install build", calls)
 
-    def test_report_fails_the_job_for_every_step_that_may_fail_without_stopping_it(self):
+    def test_report_binds_every_tolerated_step_and_the_detector_to_its_outcome(self):
         tolerant = {step_field(s, "id") for s in self.steps if step_field(s, "continue-on-error")}
-        tolerant.discard("detect")
         report = next(s for s in self.steps if "Report" in s[0])
-        reported = set(re.findall(r"^\s+([a-z]+-[a-z]+)=\$\{\{ steps\.\1\.outcome \}\}$",
-                                  "\n".join(report), re.M))
-        self.assertEqual(reported, tolerant)
-        self.assertEqual(len(tolerant), 12)
+        bound = re.findall(r"^\s+([a-z-]+)=\$\{\{ steps\.([a-z-]+)\.(\w+) \}\}$",
+                           "\n".join(report), re.M)
+        # `conclusion` is success after a continue-on-error failure, so only `outcome` counts.
+        self.assertEqual(sorted(bound), sorted((name, name, "outcome") for name in tolerant))
+        self.assertIn("detect", tolerant)
+        self.assertEqual(len(tolerant), 13)
         self.assertEqual(step_field(report, "if"), "${{ !cancelled() }}")
+
+    def test_the_gate_reads_the_detector_outcome_and_output_it_was_written_for(self):
+        gate = next(s for s in self.steps if step_field(s, "id") == "gate")
+        env = dict(re.findall(r"^          ([A-Z_]+): (.*)$", "\n".join(gate), re.M))
+        self.assertEqual(env, {
+            "DETECT_OUTCOME": "${{ steps.detect.outcome }}",
+            "DOCS_ONLY": "${{ steps.detect.outputs.docs-only }}",
+            "ANY_STAGE": "${{ inputs.enable-lint || inputs.enable-build || inputs.enable-unit-test }}",
+        })
+
+    def test_a_documentation_only_report_or_no_stage_runs_nothing_but_the_bookkeeping(self):
+        # Every step that has a condition, whatever the language, with skip=true.
+        bookkeeping = {"Detect documentation-only change", "Report"}
+        inputs_for = lambda language: {
+            "language": language, "package-manager": "npm", "enable-lint": True,
+            "enable-build": True, "enable-unit-test": True, "lint-command": "", "build-command": "",
+            "test-command": "", "skip-docs-only": True, "skip-docs-only-on-push": True,
+        }
+        pull = EVENTS[3][0]
+        for language in ("go", "node", "python", "generic"):
+            for skip, expect_setup in (("true", False), ("false", True)):
+                contexts = {"inputs": inputs_for(language), "github": pull, "cancelled": False,
+                            "steps": {"gate": {"outputs": {"skip": skip}}}}
+                running = {s[0].split(": ", 1)[1] for s in self.steps
+                           if step_field(s, "if") and evaluate(step_field(s, "if"), contexts)}
+                setup = {n for n in running if n.startswith(("Setup", "Install"))}
+                with self.subTest(language=language, skip=skip):
+                    if skip == "true":
+                        self.assertEqual(running - bookkeeping, set())
+                    expected = {
+                        "go": {"Setup Go"},
+                        "node": {"Setup Node", "Install Node dependencies"},
+                        "python": {"Setup Python", "Install Python dependencies and tools"},
+                        "generic": set(),
+                    }[language] if expect_setup else set()
+                    self.assertEqual(setup, expected)
+
+    def test_the_detector_step_runs_exactly_when_the_changes_job_would(self):
+        detect = next(s for s in self.steps if step_field(s, "id") == "detect")
+        for (github, _), opted_in, on_push in product(EVENTS, (False, True), (False, True)):
+            inputs = {"skip-docs-only": opted_in, "skip-docs-only-on-push": on_push}
+            contexts = {"inputs": inputs, "github": github, "cancelled": False}
+            with self.subTest(github=github, inputs=inputs):
+                self.assertEqual(
+                    evaluate(step_field(detect, "if"), contexts),
+                    evaluate(self.jobs["changes"]["if"], {**contexts, "inputs": {
+                        **inputs, "single-job": False, "run-on-draft": True}}),
+                )
+
+    def test_the_checkout_fetches_history_exactly_when_the_detector_runs(self):
+        detect = next(s for s in self.steps if step_field(s, "id") == "detect")
+        condition = step_field(detect, "if")[len("${{ "):-len(" }}")]
+        checkout = self.steps[0]
+        self.assertIn(f"fetch-depth: ${{{{ {condition} && (github.event_name == 'pull_request' && '2' || '0') || '1' }}}}",
+                      "\n".join(checkout))
+        self.assertIn(f"filter: ${{{{ {condition} && 'blob:none' || '' }}}}", "\n".join(checkout))
+
+    def test_validate_language_and_package_manager_checks_fail_on_unsupported_values(self):
+        validate = next(s for s in self.steps if "Validate language" in s[0])
+        node = next(s for s in self.steps if s[0].endswith("Install Node dependencies"))
+        for step, expression, good, bad in (
+            (validate, "inputs.language", "go", "ruby"),
+            (node, "inputs.package-manager", None, "bun"),
+        ):
+            for value, ok in ((good, True), (bad, False)):
+                if value is None:
+                    continue
+                script = step_script(step).replace("${{ " + expression + " }}", value)
+                with self.subTest(value=value), tempfile.TemporaryDirectory() as scratch:
+                    code = subprocess.run(["bash", "-e", "-c", script], cwd=scratch,
+                                          capture_output=True).returncode
+                    self.assertEqual(code == 0, ok)
 
     def test_self_validation_calls_the_shared_workflow_with_it(self):
         for job in ("ci", "node-ci"):
