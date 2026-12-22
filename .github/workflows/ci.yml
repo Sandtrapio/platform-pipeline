@@ -226,9 +226,9 @@ jobs:
       - name: Checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          fetch-depth: ${{ inputs.skip-docs-only && (github.event_name == 'pull_request' && '2' || '0') || '1' }}
-          filter: ${{ inputs.skip-docs-only && 'blob:none' || '' }}
-          persist-credentials: false
+          # History is needed only when the detector below runs.
+          fetch-depth: ${{ inputs.skip-docs-only && (github.event_name == 'pull_request' || (github.event_name == 'push' && inputs.skip-docs-only-on-push)) && (github.event_name == 'pull_request' && '2' || '0') || '1' }}
+          filter: ${{ inputs.skip-docs-only && (github.event_name == 'pull_request' || (github.event_name == 'push' && inputs.skip-docs-only-on-push)) && 'blob:none' || '' }}
 
       - name: Detect documentation-only change
         id: detect
@@ -315,6 +315,22 @@ jobs:
               output.write(f"docs-only={str(is_docs_only()).lower()}\n")
 
 
+      # skip=true only after a successful positive detection, or when every
+      # stage is disabled. A failed or skipped detector never skips anything.
+      - name: Decide what to run
+        id: gate
+        shell: bash
+        working-directory: .
+        env:
+          DETECT_OUTCOME: ${{ steps.detect.outcome }}
+          DOCS_ONLY: ${{ steps.detect.outputs.docs-only }}
+          ANY_STAGE: ${{ inputs.enable-lint || inputs.enable-build || inputs.enable-unit-test }}
+        run: |
+          skip=false
+          if [ "$DETECT_OUTCOME" = "success" ] && [ "$DOCS_ONLY" = "true" ]; then skip=true; fi
+          if [ "$ANY_STAGE" != "true" ]; then skip=true; fi
+          echo "skip=$skip" >> "$GITHUB_OUTPUT"
+
       - name: Validate language
         run: |
           case "${{ inputs.language }}" in
@@ -326,14 +342,14 @@ jobs:
           esac
 
       - name: Setup Go
-        if: ${{ inputs.language == 'go' && steps.detect.outputs.docs-only != 'true' }}
+        if: ${{ inputs.language == 'go' && steps.gate.outputs.skip != 'true' }}
         uses: actions/setup-go@f111f3307d8850f501ac008e886eec1fd1932a34 # v5.3.0
         with:
           go-version: ${{ inputs.go-version }}
           cache-dependency-path: ${{ inputs.working-directory }}/go.sum
 
       - name: Setup Node
-        if: ${{ inputs.language == 'node' && steps.detect.outputs.docs-only != 'true' }}
+        if: ${{ inputs.language == 'node' && steps.gate.outputs.skip != 'true' }}
         uses: actions/setup-node@1d0ff469b7ec7b3cb9d8673fde0c81c44821de2a # v4.2.0
         with:
           node-version: ${{ inputs.node-version }}
@@ -344,7 +360,7 @@ jobs:
             ${{ inputs.working-directory }}/yarn.lock
 
       - name: Setup Python
-        if: ${{ inputs.language == 'python' && steps.detect.outputs.docs-only != 'true' }}
+        if: ${{ inputs.language == 'python' && steps.gate.outputs.skip != 'true' }}
         uses: actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38 # v5.4.0
         with:
           python-version: ${{ inputs.python-version }}
@@ -355,7 +371,7 @@ jobs:
             ${{ inputs.working-directory }}/poetry.lock
 
       - name: Install Node dependencies
-        if: ${{ inputs.language == 'node' && steps.detect.outputs.docs-only != 'true' }}
+        if: ${{ inputs.language == 'node' && steps.gate.outputs.skip != 'true' }}
         run: |
           case "${{ inputs.package-manager }}" in
             npm) npm ci ;;
@@ -374,21 +390,37 @@ jobs:
           esac
 
       - name: Install Python dependencies and tools
-        if: ${{ inputs.language == 'python' && steps.detect.outputs.docs-only != 'true' }}
+        if: ${{ inputs.language == 'python' && steps.gate.outputs.skip != 'true' }}
+        env:
+          LINT_DEFAULT: ${{ inputs.enable-lint && inputs.lint-command == '' }}
+          BUILD: ${{ inputs.enable-build }}
+          BUILD_DEFAULT: ${{ inputs.enable-build && inputs.build-command == '' }}
+          TEST: ${{ inputs.enable-unit-test }}
         run: |
+          # Each stage installs what its separate job installed: nothing for a
+          # lint override, no requirements-dev for a build.
+          if [ "$LINT_DEFAULT" != "true" ] && [ "$BUILD" != "true" ] && [ "$TEST" != "true" ]; then
+            exit 0
+          fi
           python -m pip install --upgrade pip
-          if [ -f requirements-dev.txt ]; then pip install -r requirements-dev.txt; fi
-          if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
-          if [ -f pyproject.toml ]; then pip install -e ".[dev]" || pip install -e . || true; fi
-          if [ "${{ inputs.enable-lint && inputs.lint-command == '' }}" = "true" ]; then pip install ruff; fi
-          if [ "${{ inputs.enable-build && inputs.build-command == '' }}" = "true" ]; then pip install build; fi
-          if [ "${{ inputs.enable-unit-test }}" = "true" ]; then pip install pytest; fi
+          if [ "$LINT_DEFAULT" = "true" ] || [ "$TEST" = "true" ]; then
+            if [ -f requirements-dev.txt ]; then pip install -r requirements-dev.txt; fi
+          fi
+          if [ "$LINT_DEFAULT" = "true" ] || [ "$BUILD" = "true" ] || [ "$TEST" = "true" ]; then
+            if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
+          fi
+          if [ "$BUILD" = "true" ] || [ "$TEST" = "true" ]; then
+            if [ -f pyproject.toml ]; then pip install -e ".[dev]" || pip install -e . || true; fi
+          fi
+          if [ "$LINT_DEFAULT" = "true" ]; then pip install ruff; fi
+          if [ "$BUILD_DEFAULT" = "true" ] && { [ -f pyproject.toml ] || [ -f setup.py ]; }; then pip install build; fi
+          if [ "$TEST" = "true" ]; then pip install pytest; fi
 
       # Lint and build keep going on failure so one run reports all three results
       # as separate jobs would; the Report step below fails the job at the end.
       - name: Lint (Go)
         id: lint-go
-        if: ${{ inputs.enable-lint && inputs.language == 'go' && inputs.lint-command == '' && steps.detect.outputs.docs-only != 'true' }}
+        if: ${{ inputs.enable-lint && inputs.language == 'go' && inputs.lint-command == '' && steps.gate.outputs.skip != 'true' }}
         continue-on-error: true
         uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with:
@@ -397,7 +429,7 @@ jobs:
 
       - name: Lint (Node)
         id: lint-node
-        if: ${{ inputs.enable-lint && inputs.language == 'node' && inputs.lint-command == '' && steps.detect.outputs.docs-only != 'true' }}
+        if: ${{ inputs.enable-lint && inputs.language == 'node' && inputs.lint-command == '' && steps.gate.outputs.skip != 'true' }}
         continue-on-error: true
         run: |
           if node -e "process.exit(Object.prototype.hasOwnProperty.call(require('./package.json').scripts || {}, 'lint') ? 0 : 1)"; then
@@ -409,13 +441,13 @@ jobs:
 
       - name: Lint (Python)
         id: lint-python
-        if: ${{ inputs.enable-lint && inputs.language == 'python' && inputs.lint-command == '' && steps.detect.outputs.docs-only != 'true' }}
+        if: ${{ inputs.enable-lint && inputs.language == 'python' && inputs.lint-command == '' && steps.gate.outputs.skip != 'true' }}
         continue-on-error: true
         run: ruff check .
 
       - name: Lint (generic / override)
         id: lint-generic
-        if: ${{ inputs.enable-lint && (inputs.lint-command != '' || inputs.language == 'generic') && steps.detect.outputs.docs-only != 'true' }}
+        if: ${{ inputs.enable-lint && (inputs.lint-command != '' || inputs.language == 'generic') && steps.gate.outputs.skip != 'true' }}
         continue-on-error: true
         run: |
           if [ -z "${{ inputs.lint-command }}" ]; then
@@ -426,13 +458,13 @@ jobs:
 
       - name: Build (Go)
         id: build-go
-        if: ${{ inputs.enable-build && inputs.language == 'go' && inputs.build-command == '' && steps.detect.outputs.docs-only != 'true' }}
+        if: ${{ inputs.enable-build && inputs.language == 'go' && inputs.build-command == '' && steps.gate.outputs.skip != 'true' }}
         continue-on-error: true
         run: go build ./...
 
       - name: Build (Node)
         id: build-node
-        if: ${{ inputs.enable-build && inputs.language == 'node' && inputs.build-command == '' && steps.detect.outputs.docs-only != 'true' }}
+        if: ${{ inputs.enable-build && inputs.language == 'node' && inputs.build-command == '' && steps.gate.outputs.skip != 'true' }}
         continue-on-error: true
         run: |
           if node -e "process.exit(Object.prototype.hasOwnProperty.call(require('./package.json').scripts || {}, 'build') ? 0 : 1)"; then
@@ -443,7 +475,7 @@ jobs:
 
       - name: Build (Python)
         id: build-python
-        if: ${{ inputs.enable-build && inputs.language == 'python' && inputs.build-command == '' && steps.detect.outputs.docs-only != 'true' }}
+        if: ${{ inputs.enable-build && inputs.language == 'python' && inputs.build-command == '' && steps.gate.outputs.skip != 'true' }}
         continue-on-error: true
         run: |
           python -m compileall -q .
@@ -453,7 +485,7 @@ jobs:
 
       - name: Build (generic / override)
         id: build-generic
-        if: ${{ inputs.enable-build && (inputs.build-command != '' || inputs.language == 'generic') && steps.detect.outputs.docs-only != 'true' }}
+        if: ${{ inputs.enable-build && (inputs.build-command != '' || inputs.language == 'generic') && steps.gate.outputs.skip != 'true' }}
         continue-on-error: true
         run: |
           if [ -z "${{ inputs.build-command }}" ]; then
@@ -464,13 +496,13 @@ jobs:
 
       - name: Unit test (Go)
         id: test-go
-        if: ${{ inputs.enable-unit-test && inputs.language == 'go' && inputs.test-command == '' && steps.detect.outputs.docs-only != 'true' }}
+        if: ${{ inputs.enable-unit-test && inputs.language == 'go' && inputs.test-command == '' && steps.gate.outputs.skip != 'true' }}
         continue-on-error: true
         run: go test ./...
 
       - name: Unit test (Node)
         id: test-node
-        if: ${{ inputs.enable-unit-test && inputs.language == 'node' && inputs.test-command == '' && steps.detect.outputs.docs-only != 'true' }}
+        if: ${{ inputs.enable-unit-test && inputs.language == 'node' && inputs.test-command == '' && steps.gate.outputs.skip != 'true' }}
         continue-on-error: true
         run: |
           if node -e "process.exit(Object.prototype.hasOwnProperty.call(require('./package.json').scripts || {}, 'test') ? 0 : 1)"; then
@@ -482,13 +514,13 @@ jobs:
 
       - name: Unit test (Python)
         id: test-python
-        if: ${{ inputs.enable-unit-test && inputs.language == 'python' && inputs.test-command == '' && steps.detect.outputs.docs-only != 'true' }}
+        if: ${{ inputs.enable-unit-test && inputs.language == 'python' && inputs.test-command == '' && steps.gate.outputs.skip != 'true' }}
         continue-on-error: true
         run: pytest -q
 
       - name: Unit test (generic / override)
         id: test-generic
-        if: ${{ inputs.enable-unit-test && (inputs.test-command != '' || inputs.language == 'generic') && steps.detect.outputs.docs-only != 'true' }}
+        if: ${{ inputs.enable-unit-test && (inputs.test-command != '' || inputs.language == 'generic') && steps.gate.outputs.skip != 'true' }}
         continue-on-error: true
         run: |
           if [ -z "${{ inputs.test-command }}" ]; then
@@ -502,6 +534,7 @@ jobs:
         shell: bash
         env:
           OUTCOMES: >-
+            detect=${{ steps.detect.outcome }}
             lint-go=${{ steps.lint-go.outcome }}
             lint-node=${{ steps.lint-node.outcome }}
             lint-python=${{ steps.lint-python.outcome }}

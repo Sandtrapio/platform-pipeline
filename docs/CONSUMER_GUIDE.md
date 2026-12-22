@@ -170,11 +170,12 @@ jobs:
       skip-docs-only: true   # optional; detection is the first step, not a billed job
 ```
 
-- The check is `ci / check`. `ci / lint`, `ci / build`, `ci / unit-test` and `ci / changes` then show as skipped, which is not billed. A ruleset that requires the three old names is satisfied by the skip, so require `ci / check` instead.
-- Lint and build keep going after a failure, so one run reports all three results as the separate jobs would. The final `Report` step fails the job if any of them failed.
+- Check that your pinned release declares `single-job` before you pass it: an older revision, including `v1`, rejects the workflow because the input is unknown.
+- The check is named after your caller job: with a caller job `ci` it is `ci / check`, with a caller job `web` it is `web / check`. `ci / lint`, `ci / build`, `ci / unit-test` and `ci / changes` then show as skipped, which is not billed. A ruleset that requires the three old names is satisfied by the skip, so require `<caller job> / check` instead.
+- Lint and build keep going after a failure, so one run reports all three results as the separate jobs would. The final `Report` step fails the job if any of them failed, or if the documentation-only detection itself failed; a failed detection never skips anything, so the commands still run.
 - Setup, checkout and installation happen once. The job bills the sum of its steps rounded up once, not each step.
 - You lose separate check names and parallel wall time: the job takes about the sum of the three, not the longest.
-- It is off by default and a `v2` input; `v1` rejects it. `enable-*`, `*-command`, `run-on-draft` and `docs-patterns` work as before. When detection fails, every step runs.
+- It is off by default and a `v2` input; `v1` rejects it. `enable-*`, `*-command`, `run-on-draft` and `docs-patterns` work as before. Each stage installs only what its separate job installed, and a call with every stage disabled sets up and installs nothing. The job does not persist checkout credentials differently from the separate jobs: the default applies.
 
 ## Full example with image build, release, and deploy
 
