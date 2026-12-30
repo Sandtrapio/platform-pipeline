@@ -79,7 +79,7 @@ on:
         type: string
         default: "v2.15.0"
       runner:
-        description: "GitHub-hosted runner label"
+        description: "One runner label (hosted or self-hosted)"
         required: false
         type: string
         default: "ubuntu-latest"
@@ -115,7 +115,7 @@ jobs:
   changes:
     name: changes
     if: ${{ !inputs.single-job && inputs.skip-docs-only && (github.event_name == 'pull_request' || (github.event_name == 'push' && inputs.skip-docs-only-on-push)) && (inputs.run-on-draft || github.event.pull_request.draft != true) }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner }}
     timeout-minutes: 10
     permissions:
       contents: read
