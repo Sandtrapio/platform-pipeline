@@ -302,9 +302,11 @@ class SingleJobTests(unittest.TestCase):
             self.assertEqual(scalars(definition, 3).get("single-job"), "true", job)
 
     def test_self_validation_cancels_superseded_pull_request_runs_only(self):
-        text = "\n".join(workflow_lines("self-validate"))
-        self.assertIn("group: self-validate-${{ github.event.pull_request.number || github.sha }}", text)
-        self.assertIn("cancel-in-progress: ${{ github.event_name == 'pull_request' }}", text)
+        workflow = workflow_lines("self-validate")
+        self.assertEqual(set(scalars(block(workflow, "on"), 1)), {"pull_request"})
+        concurrency = scalars(block(workflow, "concurrency"), 1)
+        self.assertEqual(concurrency["group"], "self-validate-${{ github.event.pull_request.number }}")
+        self.assertEqual(concurrency["cancel-in-progress"], "true")
 
 
 if __name__ == "__main__":
