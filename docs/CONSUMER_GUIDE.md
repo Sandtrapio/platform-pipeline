@@ -154,6 +154,8 @@ Additions, deletions and both paths of a rename count. CI also runs when the cha
 
 `security.yml` is unaffected, so the secret scan runs on documentation changes. `build-image.yml`, `release.yml`, `deploy.yml` and the conditions of your caller jobs are unchanged: a documentation push that builds or deploys today still does, and by default it runs CI first. The `changes` job uses the caller's `runner` input, which accepts one hosted or self-hosted runner label and defaults to `ubuntu-latest`. On a draft it skips like the other jobs.
 
+For documentation-only detection, put `python3` and Git 2.18 or later on the self-hosted runner's `PATH`. Detection in either `changes` or `check` uses a partial clone, so a reused workspace can still lack historical file contents after a full-history fetch. Use a fresh, unfiltered full-history checkout for jobs that need those contents offline.
+
 ## One job per call (fewer billed minutes)
 
 GitHub bills every job separately and rounds each up to a whole minute. `ci.yml` normally runs `changes` (only with `skip-docs-only`), `lint`, `build` and `unit-test` as separate jobs, so a call of about 75 seconds of work bills four to six minutes. Set `single-job: true` to run the same detection, lint, build and test commands as steps of one job named `check`:
