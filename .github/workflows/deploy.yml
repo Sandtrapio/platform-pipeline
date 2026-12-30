@@ -52,7 +52,7 @@ on:
         type: boolean
         default: false
       runner:
-        description: "GitHub-hosted runner label"
+        description: "One runner label (hosted or self-hosted)"
         required: false
         type: string
         default: "ubuntu-latest"

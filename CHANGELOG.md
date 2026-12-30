@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- `ci.yml`: `ci / changes` uses the caller's `runner` label, so documentation-only detection can run on the same self-hosted runner as the other CI jobs. The default remains `ubuntu-latest`.
+
 ### Added
 
 - `scripts/quality`: an advisory local check for Go test quality (Gremlins mutation testing and the `usetesting` lint rule), run by hand or by an agent. No workflow, check name or caller changes. See [docs/QUALITY.md](docs/QUALITY.md).

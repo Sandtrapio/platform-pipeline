@@ -152,7 +152,7 @@ Additions, deletions and both paths of a rename count. CI also runs when the cha
 
 ### What still runs
 
-`security.yml` is unaffected, so the secret scan runs on documentation changes. `build-image.yml`, `release.yml`, `deploy.yml` and the conditions of your caller jobs are unchanged: a documentation push that builds or deploys today still does, and by default it runs CI first. The `changes` job runs on `ubuntu-latest` and does not use the `runner` input. On a draft it skips like the other jobs.
+`security.yml` is unaffected, so the secret scan runs on documentation changes. `build-image.yml`, `release.yml`, `deploy.yml` and the conditions of your caller jobs are unchanged: a documentation push that builds or deploys today still does, and by default it runs CI first. The `changes` job uses the caller's `runner` input, which accepts one hosted or self-hosted runner label and defaults to `ubuntu-latest`. On a draft it skips like the other jobs.
 
 ## One job per call (fewer billed minutes)
 

@@ -214,6 +214,9 @@ class DocumentationOnlyGateTests(unittest.TestCase):
         self.jobs = jobs(workflow_lines("ci"))
         self.ready = pull_request("synchronize", False)
 
+    def test_the_detector_uses_the_callers_runner(self):
+        self.assertEqual(self.jobs["changes"]["runs-on"], "${{ inputs.runner }}")
+
     def test_application_jobs_skip_only_on_a_positive_documentation_only_report(self):
         for job, enable_input in SHARED_JOBS["ci"].items():
             self.assertEqual(self.jobs[job]["needs"], "changes")
